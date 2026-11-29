@@ -409,3 +409,41 @@ test("Node built-ins, aliases and relative paths keep their own fixes after the 
     assert.doesNotMatch(r.stdout, /module-not-found-package/, text);
   }
 });
+
+const WH_HEAD = "import Stripe from \"stripe\";\nconst stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);\nexport async function POST(req: Request) {\n  const sig = req.headers.get(\"stripe-signature\")!;\n";
+test("Stripe webhook verified against a parsed body is a warning with file:line (every event fails signature checks)", () => {
+  const cases = {
+    "src/app/api/a/route.ts": WH_HEAD + "  const event = stripe.webhooks.constructEvent(JSON.stringify(await req.json()), sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  return Response.json({ ok: event.id });\n}\n",
+    "src/app/api/b/route.ts": WH_HEAD + "  const body = await req.json();\n  const event = await stripe.webhooks.constructEventAsync(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  return Response.json({ ok: event.id });\n}\n",
+    "src/app/api/c/route.ts": WH_HEAD + "  console.log(await req.json());\n  const event = stripe.webhooks.constructEvent(await req.text(), sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  return Response.json({ ok: event.id });\n}\n",
+    "pages/api/webhook.ts": "import Stripe from \"stripe\";\nconst stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);\nexport default function handler(req: any, res: any) {\n  const event = stripe.webhooks.constructEvent(req.body, req.headers[\"stripe-signature\"], process.env.STRIPE_WEBHOOK_SECRET!);\n  res.json({ ok: event.id });\n}\n",
+  };
+  const dir = nested({ "package.json": JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0", stripe: "23.0.0" } }), ...cases });
+  const r = run([dir, "--json"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const f = JSON.parse(r.stdout).findings.filter((x) => /parsed body/.test(x.title));
+  assert.equal(f.length, 1, r.stdout);
+  assert.equal(f[0].severity, "warn");
+  assert.match(f[0].title, /pages\/api\/webhook\.ts:4/);
+  assert.match(f[0].title, /src\/app\/api\/a\/route\.ts:5/);
+  assert.match(f[0].title, /src\/app\/api\/b\/route\.ts:6/);
+  assert.match(f[0].title, /and 1 more/);
+  assert.match(f[0].url, /fix\/stripe\/missing-raw-body/);
+  const t = run([dir]);
+  assert.match(t.stdout, /WARN\s+Stripe webhook verified against a parsed body/);
+  assert.doesNotMatch(t.stdout, /check the webhook route/);
+});
+
+test("no parsed body warning for raw text or Buffer bodies, comments, strings, test files or Express raw", () => {
+  const dir = nested({
+    "package.json": PKG,
+    "src/app/api/stripe/webhook/route.ts": WH_HEAD + "  // never: constructEvent(JSON.stringify(await req.json()), sig, s)\n  const body = await req.text();\n  const event = stripe.webhooks.constructEvent(body, sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  const data = JSON.parse(body);\n  return Response.json({ ok: event.id, data });\n}\n",
+    "src/app/api/buf/route.ts": WH_HEAD + "  const event = stripe.webhooks.constructEvent(Buffer.from(await req.arrayBuffer()), sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  return Response.json({ ok: event.id });\n}\n",
+    "src/lib/doc.ts": "export const wrong = \"stripe.webhooks.constructEvent(JSON.stringify(await req.json()), sig, secret)\";\n",
+    "tests/webhook.test.ts": "stripe.webhooks.constructEvent(JSON.stringify(payload), header, secret);\n",
+    "src/app/api/express/route.ts": "app.post('/wh', express.raw({ type: 'application/json' }), (req, res) => { stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], s); });\n",
+  });
+  const r = run([dir, "--json"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).findings.filter((x) => /parsed body/.test(x.title)), []);
+});

@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.14";
+const VERSION = "0.1.15";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -211,6 +211,43 @@ export function findStripePriceIds(text: string): { line: number; id: string }[]
   }
   return hits;
 }
+/* Stripe webhook verified against a parsed body (fix page /fix/stripe/missing-raw-body). Reproduced Nov 29, 2026 with stripe-node 23.0.0
+ * and a signed test payload: constructEvent(JSON.stringify(await req.json())) throws "No signatures found matching the expected signature
+ * for payload" (Stripe signs the exact bytes it sent, and re-stringified JSON never matches them), constructEvent(await req.json()) throws
+ * "Webhook payload must be provided as a string or a Buffer", and req.json() followed by req.text() throws "Body is unusable: Body has
+ * already been read". await req.text() and Buffer.from(await req.arrayBuffer()) verify. So every event fails and nothing syncs.
+ * Only the first argument of constructEvent / constructEventAsync is looked at; comments and strings are ignored. */
+export function findParsedWebhookBodies(text: string, rel = ""): { line: number; why: string }[] {
+  const code = blankNonCode(text);
+  const hits: { line: number; why: string }[] = [];
+  const re = /\.constructEvent(?:Async)?\s*\(/g;
+  const lineOf = (i: number) => code.slice(0, i).split("\n").length;
+  const nextRoute = /(?:^|\/)(?:app|pages)\//.test(rel);
+  for (let m; (m = re.exec(code)); ) {
+    // first argument: up to the first comma at depth 0
+    let i = m.index + m[0].length, depth = 0; const start = i;
+    for (; i < code.length; i++) { const ch = code[i]; if ("([{".includes(ch)) depth++; else if (")]}".includes(ch)) { if (!depth) break; depth--; } else if (ch === "," && !depth) break; }
+    const arg = code.slice(start, i).trim();
+    let why = "";
+    if (/^JSON\.stringify\s*\(/.test(arg)) why = "re-stringified JSON (JSON.stringify), which never matches the bytes Stripe signed";
+    else if (/^(?:await\s+)?[\w$.]+\.json\s*\(\s*\)$/.test(arg)) why = "a parsed object from .json()";
+    else if (/^[A-Za-z_$][\w$]*$/.test(arg)) {
+      const decl = new RegExp(`\\b(?:const|let|var)\\s+${arg.replace(/\$/g, "\\$")}\\s*(?::[^=]+)?=\\s*(await\\s+[\\w$.]+\\.json\\s*\\(\\s*\\)|JSON\\.(?:parse|stringify)\\s*\\()`).exec(code);
+      if (decl) why = decl[1].startsWith("JSON.stringify") ? "re-stringified JSON (JSON.stringify), which never matches the bytes Stripe signed" : decl[1].startsWith("JSON.parse") ? "a parsed object (JSON.parse)" : `${arg}, a parsed object from .json()`;
+    } else if (nextRoute && /^[\w$]+\.body$/.test(arg) && !/\b(?:express|bodyParser)\.raw\s*\(/.test(code)) why = `${arg}, which in Next.js is a parsed object (Pages Router) or a stream (App Router), not the raw text`;
+    if (!why) {
+      // body read as JSON first, then again as text for verification
+      const t = /^(?:await\s+)?([\w$]+)\.text\s*\(\s*\)$/.exec(arg) ?? (/^[A-Za-z_$][\w$]*$/.test(arg) ? new RegExp(`\\b(?:const|let|var)\\s+${arg.replace(/\$/g, "\\$")}\\s*(?::[^=]+)?=\\s*await\\s+([\\w$]+)\\.text\\s*\\(`).exec(code) : null);
+      if (t) {
+        const jsonAt = code.search(new RegExp(`\\b${t[1].replace(/\$/g, "\\$")}\\.json\\s*\\(\\s*\\)`));
+        const textAt = code.search(new RegExp(`\\b${t[1].replace(/\$/g, "\\$")}\\.text\\s*\\(`));
+        if (jsonAt >= 0 && jsonAt < textAt) why = `${t[1]}.json() runs before ${t[1]}.text(), and a request body can only be read once`;
+      }
+    }
+    if (why) hits.push({ line: lineOf(m.index), why });
+  }
+  return hits;
+}
 export const isTestFile = (rel: string) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 export const isClientFile = (text: string) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
 function sourceFiles(root: string, max = 4000): string[] {
@@ -276,12 +313,14 @@ function projectMode(dir: string, json: boolean) {
   const client: string[] = [], server: string[] = [];
   const shortAi: string[] = [], edgeAi: string[] = [], textLoops: string[] = [];
   const priceIds: string[] = [];
+  const rawBody: { at: string; why: string }[] = [];
   for (const f of sourceFiles(abs)) {
     let t: string | null = null;
     try { if (fs.statSync(path.join(abs, f)).size <= 512_000) t = readIf(path.join(abs, f)); } catch { /* unreadable */ }
     if (t == null) continue;
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
+    if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}…)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -302,6 +341,8 @@ function projectMode(dir: string, json: boolean) {
 
   if (priceIds.length) findings.push({ severity: "info", title: `Stripe price id written into code: ${where(priceIds)}`, detail: "Test mode and live mode are separate in Stripe, so a test price_ id in code fails in production with No such price (a similar object exists in test mode), and checkout breaks for every buyer. Fine only if this exact id is a live price used nowhere else.", fix: ["Read the id from an env var instead, e.g. process.env.STRIPE_PRICE_ID, with the test id in .env.local and the live id on your host", "Copy the product to live mode in the Stripe Dashboard and use the new live price_ id there", "Check one: stripe prices retrieve price_... (add --live for the live key)"], file: priceIds[0].split(":")[0], url: ref("/fix/stripe/no-such-price") });
 
+  if (rawBody.length) findings.push({ severity: "warn", title: `Stripe webhook verified against a parsed body: ${where(rawBody.map((r) => r.at))}`, detail: `constructEvent gets ${rawBody[0].why}. Stripe signs the exact bytes it sent, so every event fails with No signatures found matching the expected signature (or Webhook payload must be provided as a string or a Buffer, or Body is unusable), the route returns 400 and no subscription is ever saved (checked with stripe 23.0.0).`, fix: ["Read the body once as text: const body = await req.text(), then stripe.webhooks.constructEvent(body, signature, secret)", "Don't call req.json() before it; use event.data.object after verification instead", "Pages Router: export const config = { api: { bodyParser: false } } and pass the raw Buffer"], file: rawBody[0].at.split(":")[0], url: ref("/fix/stripe/missing-raw-body") });
+
   // middleware.ts on Next.js 16
   for (const n of ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"]) {
     const t = readIf(path.join(abs, n)); if (t == null || !looksLikeMiddleware(t)) continue;
@@ -314,7 +355,8 @@ function projectMode(dir: string, json: boolean) {
   const hasMw = findings.some((f) => /should be .*proxy/.test(f.title));
   const hasProxy = ["proxy.ts", "proxy.js", "src/proxy.ts", "src/proxy.js"].some((n) => fs.existsSync(path.join(abs, n)));
   const anyMwFile = ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"].some((n) => fs.existsSync(path.join(abs, n)));
-  const list = findings.filter((f) => !(f.title === "Next.js 16: middleware.ts is now proxy.ts" && (hasMw || hasProxy || !anyMwFile)));
+  // and the generic "check the webhook route" note when the parsed body warning already names the file
+  const list = findings.filter((f) => !(f.title === "Next.js 16: middleware.ts is now proxy.ts" && (hasMw || hasProxy || !anyMwFile)) && !(rawBody.length && f.severity === "info" && /: check the webhook route$/.test(f.title)));
 
   const order = { leak: 0, warn: 1, info: 2, ok: 3 } as const;
   list.sort((a, b) => order[a.severity] - order[b.severity]);

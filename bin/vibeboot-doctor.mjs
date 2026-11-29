@@ -1779,7 +1779,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.14";
+var VERSION = "0.1.15";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -1991,6 +1991,43 @@ function findStripePriceIds(text) {
   }
   return hits;
 }
+function findParsedWebhookBodies(text, rel = "") {
+  const code = blankNonCode(text);
+  const hits = [];
+  const re = /\.constructEvent(?:Async)?\s*\(/g;
+  const lineOf = (i) => code.slice(0, i).split("\n").length;
+  const nextRoute = /(?:^|\/)(?:app|pages)\//.test(rel);
+  for (let m; m = re.exec(code); ) {
+    let i = m.index + m[0].length, depth = 0;
+    const start = i;
+    for (; i < code.length; i++) {
+      const ch = code[i];
+      if ("([{".includes(ch)) depth++;
+      else if (")]}".includes(ch)) {
+        if (!depth) break;
+        depth--;
+      } else if (ch === "," && !depth) break;
+    }
+    const arg = code.slice(start, i).trim();
+    let why = "";
+    if (/^JSON\.stringify\s*\(/.test(arg)) why = "re-stringified JSON (JSON.stringify), which never matches the bytes Stripe signed";
+    else if (/^(?:await\s+)?[\w$.]+\.json\s*\(\s*\)$/.test(arg)) why = "a parsed object from .json()";
+    else if (/^[A-Za-z_$][\w$]*$/.test(arg)) {
+      const decl = new RegExp(`\\b(?:const|let|var)\\s+${arg.replace(/\$/g, "\\$")}\\s*(?::[^=]+)?=\\s*(await\\s+[\\w$.]+\\.json\\s*\\(\\s*\\)|JSON\\.(?:parse|stringify)\\s*\\()`).exec(code);
+      if (decl) why = decl[1].startsWith("JSON.stringify") ? "re-stringified JSON (JSON.stringify), which never matches the bytes Stripe signed" : decl[1].startsWith("JSON.parse") ? "a parsed object (JSON.parse)" : `${arg}, a parsed object from .json()`;
+    } else if (nextRoute && /^[\w$]+\.body$/.test(arg) && !/\b(?:express|bodyParser)\.raw\s*\(/.test(code)) why = `${arg}, which in Next.js is a parsed object (Pages Router) or a stream (App Router), not the raw text`;
+    if (!why) {
+      const t = /^(?:await\s+)?([\w$]+)\.text\s*\(\s*\)$/.exec(arg) ?? (/^[A-Za-z_$][\w$]*$/.test(arg) ? new RegExp(`\\b(?:const|let|var)\\s+${arg.replace(/\$/g, "\\$")}\\s*(?::[^=]+)?=\\s*await\\s+([\\w$]+)\\.text\\s*\\(`).exec(code) : null);
+      if (t) {
+        const jsonAt = code.search(new RegExp(`\\b${t[1].replace(/\$/g, "\\$")}\\.json\\s*\\(\\s*\\)`));
+        const textAt = code.search(new RegExp(`\\b${t[1].replace(/\$/g, "\\$")}\\.text\\s*\\(`));
+        if (jsonAt >= 0 && jsonAt < textAt) why = `${t[1]}.json() runs before ${t[1]}.text(), and a request body can only be read once`;
+      }
+    }
+    if (why) hits.push({ line: lineOf(m.index), why });
+  }
+  return hits;
+}
 var isTestFile = (rel) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 var isClientFile = (text) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
 function sourceFiles(root, max = 4e3) {
@@ -2055,6 +2092,7 @@ function projectMode(dir, json) {
   const client = [], server = [];
   const shortAi = [], edgeAi = [], textLoops = [];
   const priceIds = [];
+  const rawBody = [];
   for (const f of sourceFiles(abs)) {
     let t = null;
     try {
@@ -2064,6 +2102,7 @@ function projectMode(dir, json) {
     if (t == null) continue;
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
+    if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}\u2026)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -2080,6 +2119,7 @@ function projectMode(dir, json) {
   if (edgeAi.length) findings.push({ severity: "info", title: `Edge runtime on an AI streaming route: ${where(edgeAi)}`, detail: "On Vercel an Edge function has to start its response within 25 seconds, so a slow first token from the model fails before anything streams. Node.js functions get the full duration.", fix: ['Remove export const runtime = "edge" unless something in this route needs Edge', "Then set export const maxDuration if you need more than your project's default"], file: edgeAi[0].split(":")[0], url: aiUrl });
   if (textLoops.length) findings.push({ severity: "info", title: `AI SDK textStream hides provider errors: ${where(textLoops)}`, detail: "streamText's textStream skips error parts, so a wrong API key, an account with no credits (OpenAI 429 insufficient_quota) or a provider outage just ends this loop with no text, and the catch around it never runs. Users get a blank answer, and any refund, retry or error message in that catch is skipped (checked with ai 7.0.142).", fix: ['Loop over result.stream instead (fullStream on older AI SDK versions): yield part.text when part.type is "text-delta", throw part.error when part.type is "error"', "Or pass onError to streamText, keep the error, and handle it after the loop"], file: textLoops[0].split(":")[0], url: ref("/fix/nextjs/openai-429-quota") });
   if (priceIds.length) findings.push({ severity: "info", title: `Stripe price id written into code: ${where(priceIds)}`, detail: "Test mode and live mode are separate in Stripe, so a test price_ id in code fails in production with No such price (a similar object exists in test mode), and checkout breaks for every buyer. Fine only if this exact id is a live price used nowhere else.", fix: ["Read the id from an env var instead, e.g. process.env.STRIPE_PRICE_ID, with the test id in .env.local and the live id on your host", "Copy the product to live mode in the Stripe Dashboard and use the new live price_ id there", "Check one: stripe prices retrieve price_... (add --live for the live key)"], file: priceIds[0].split(":")[0], url: ref("/fix/stripe/no-such-price") });
+  if (rawBody.length) findings.push({ severity: "warn", title: `Stripe webhook verified against a parsed body: ${where(rawBody.map((r) => r.at))}`, detail: `constructEvent gets ${rawBody[0].why}. Stripe signs the exact bytes it sent, so every event fails with No signatures found matching the expected signature (or Webhook payload must be provided as a string or a Buffer, or Body is unusable), the route returns 400 and no subscription is ever saved (checked with stripe 23.0.0).`, fix: ["Read the body once as text: const body = await req.text(), then stripe.webhooks.constructEvent(body, signature, secret)", "Don't call req.json() before it; use event.data.object after verification instead", "Pages Router: export const config = { api: { bodyParser: false } } and pass the raw Buffer"], file: rawBody[0].at.split(":")[0], url: ref("/fix/stripe/missing-raw-body") });
   for (const n2 of ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"]) {
     const t = readIf(path.join(abs, n2));
     if (t == null || !looksLikeMiddleware(t)) continue;
@@ -2091,7 +2131,7 @@ function projectMode(dir, json) {
   const hasMw = findings.some((f) => /should be .*proxy/.test(f.title));
   const hasProxy = ["proxy.ts", "proxy.js", "src/proxy.ts", "src/proxy.js"].some((n2) => fs.existsSync(path.join(abs, n2)));
   const anyMwFile = ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"].some((n2) => fs.existsSync(path.join(abs, n2)));
-  const list = findings.filter((f) => !(f.title === "Next.js 16: middleware.ts is now proxy.ts" && (hasMw || hasProxy || !anyMwFile)));
+  const list = findings.filter((f) => !(f.title === "Next.js 16: middleware.ts is now proxy.ts" && (hasMw || hasProxy || !anyMwFile)) && !(rawBody.length && f.severity === "info" && /: check the webhook route$/.test(f.title)));
   const order = { leak: 0, warn: 1, info: 2, ok: 3 };
   list.sort((a, b) => order[a.severity] - order[b.severity]);
   const n = (s) => list.filter((f) => f.severity === s).length;
@@ -2153,6 +2193,7 @@ export {
   blankNonCode,
   findAiRouteLimits,
   findEnvDestructures,
+  findParsedWebhookBodies,
   findStripePriceIds,
   findTextStreamLoops,
   isClientFile,
