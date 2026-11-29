@@ -30,6 +30,7 @@ Node 18 or newer. No dependencies. It runs offline, uploads nothing, and never p
 | `next` as a range or `latest`, and `next` / `eslint-config-next` drift | Each install can build against a different Next.js |
 | NextAuth v4 vs Auth.js v5 (and the v4 Prisma adapter) | Agents mix the two APIs |
 | `prisma generate` missing from build/postinstall, CLI and client version drift | The classic Vercel "outdated Prisma Client" error |
+| Stripe webhooks that pass a parsed body to `constructEvent` (`JSON.stringify(await req.json())`, a `.json()` result, `req.body`, or `req.json()` read before `req.text()`) | Stripe signs the exact bytes it sent, so every event fails with `No signatures found matching the expected signature` and no subscription is saved |
 | Stripe installed | Points you at the raw-body check for webhook signatures |
 
 Each finding links to the full write-up at [vibeboot.dev/fix](https://vibeboot.dev/fix?ref=github), with a copy-paste prompt for your agent.
@@ -53,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@0359af0a8d50cd39ec69e19b148b0aa0f9ea91e9 # v0.1.14
+      - uses: vibeboot/vibeboot-doctor@2f7fbd694fff8615706804b2f0b846f760ce89ae # v0.1.15
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
