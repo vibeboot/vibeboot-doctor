@@ -1,6 +1,6 @@
 # vibeboot-doctor
 
-Checks a Next.js project for the mistakes AI coding agents make most, and matches pasted errors against 78 verified fixes for Next.js, Auth.js, Prisma and Stripe.
+Checks a Next.js project for the mistakes AI coding agents make most, and matches pasted errors against 79 verified fixes for Next.js, Auth.js, Prisma and Stripe.
 
 ```bash
 # in your project folder
@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@1000b953907e586e1764faa79d319aecaade3a9c # v0.1.16
+      - uses: vibeboot/vibeboot-doctor@4f50cd0658a3e61c9aadbb6715bf22120c300ac5 # v0.1.17
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
