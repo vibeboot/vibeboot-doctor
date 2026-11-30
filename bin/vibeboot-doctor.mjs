@@ -195,6 +195,19 @@ git clone . /tmp/check && cd /tmp/check && npm ci && npm run build` },
     prompt: 'Next.js says Server Actions must be async. In every "use server" file, make exported actions async and move any non-action exports (helpers, constants, types used at runtime) into a separate module.'
   },
   {
+    id: "failed-to-find-server-action",
+    quick: "set NEXT_SERVER_ACTIONS_ENCRYPTION_KEY at build time and reload stale tabs",
+    name: "Failed to find Server Action (after a new deploy)",
+    where: "server log",
+    looksLike: 'Error: Failed to find Server Action "40d650713d088e2cf3a250dc2a0b7835251e498bcb". This request might be from an older or newer deployment.\n\nServer Action "40d650713d088e2cf3a250dc2a0b7835251e498bcb" was not found on the server.\n(browser console, after the form POST comes back 409)',
+    match: ["failed to find server action", "was not found on the server", "this request might be from an older or newer deployment", "older or newer deployment", "server reference id did not match", "unrecognizedactionerror", "next_server_actions_encryption_key", "docs/messages/failed-to-find-server-action"],
+    means: "Every Server Action gets an ID when next build runs, and the page in the browser keeps the IDs from the build it was loaded from. If you deploy while someone has the page open, their next form submit sends an old ID, the new server can't find it and answers 409, and the form does nothing. The surprise is that you don't have to touch the action for this to happen. In our Next.js 16.4.5 test the IDs changed on every clean build of the same code, because next build signs them with a random key it keeps in .next/cache and renews every 14 days. Many CI and Docker builds start without that cache, so every deploy breaks every open tab.",
+    causes: ["You deployed while users had the page open, and the build started without .next/cache (CI, Docker, a fresh clone), so every action got a new ID", "You renamed, moved or deleted the action, so its ID is gone for real", "Self hosting on more than one server or container, each with its own build, so a request built on one instance lands on another", "A CDN or the browser served an old cached HTML page or JS chunk after the deploy", 'The message says "Server Reference ID did not match the expected format" instead: client and server run different Next.js versions, or a bot or security scanner is sending junk requests'],
+    fix: ["Set NEXT_SERVER_ACTIONS_ENCRYPTION_KEY where next build runs, to a base64 key of 16, 24 or 32 bytes (openssl rand -base64 32). Keep the same value for every build and every instance. In our test two clean builds with the same key gave the same action IDs, and an old tab kept working across the redeploy", "Treat it like a secret. Store it in your host's or CI's secret settings, never in a NEXT_PUBLIC_ variable or in git", "Self hosting several instances? Build once and ship the same .next output to all of them instead of building on each one", "On Vercel, turn on Skew Protection in Project Settings so the old deployment keeps answering old tabs for a while", "Changed or removed an action on purpose? No key can save those old tabs. Catch the error with unstable_isUnrecognizedActionError from next/navigation and reload the page, like the code below. In our test that turned a dead click into a fresh page", "Don't cache HTML for long at your CDN, so new visitors get the page that matches the current build"],
+    code: { file: "src/app/save-button.tsx", body: '"use client";\nimport { unstable_isUnrecognizedActionError } from "next/navigation";\nimport { saveNote } from "./actions";\n\nexport function SaveButton() {\n  async function onClick() {\n    try {\n      await saveNote(new FormData());\n    } catch (err) {\n      // The tab is older than the deploy. Reload to get the new build.\n      if (unstable_isUnrecognizedActionError(err)) return window.location.reload();\n      throw err;\n    }\n  }\n  return <button onClick={onClick}>Save</button>;\n}' },
+    prompt: `My Next.js app logs "Failed to find Server Action ... This request might be from an older or newer deployment" after deploys, and users who had the page open get a form that does nothing. Tell me where next build runs for this project (CI, Docker, the host) and add NEXT_SERVER_ACTIONS_ENCRYPTION_KEY there as a secret build time variable with one fixed base64 value of 32 bytes, the same for every build and every instance. Don't put it in a NEXT_PUBLIC_ variable or commit it. If we run more than one instance, make sure they all use one build output. Then, for client components that call Server Actions directly, wrap the call in try/catch and reload the page when unstable_isUnrecognizedActionError from next/navigation returns true. Don't rename or move any existing actions. List every file you changed.`
+  },
+  {
     id: "use-search-params-suspense",
     agent: true,
     quick: "wrap the component in <Suspense>",
@@ -1524,12 +1537,13 @@ var NOV19 = { on: "November 19, 2026", iso: "2026-11-19" };
 var NOV20 = { on: "November 20, 2026", iso: "2026-11-20" };
 var NOV21 = { on: "November 21, 2026", iso: "2026-11-21" };
 var NOV23 = { on: "November 23, 2026", iso: "2026-11-23" };
+var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23 }
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30 }
 };
 
 // src/lib/doctor.ts
@@ -1779,7 +1793,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.16";
+var VERSION = "0.1.17";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);

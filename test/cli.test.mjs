@@ -160,14 +160,23 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 78 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 78 known fixes/);
+test("error mode knows all 79 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 79 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
   const e = run(["process.env.NEXT_PUBLIC_API_URL is undefined in production"]);
   assert.equal(e.status, 0, e.stdout);
   assert.match(e.stdout, /fix\/nextjs\/next-public-env-undefined/);
+});
+
+test("Failed to find Server Action routes to the deploy skew fix, not the Stripe 404 fix", () => {
+  const r = run(['Error: Failed to find Server Action "40d650713d088e2cf3a250dc2a0b7835251e498bcb". This request might be from an older or newer deployment.']);
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /fix\/nextjs\/failed-to-find-server-action/);
+  assert.doesNotMatch(r.stdout.split("\n").slice(0, 6).join("\n"), /not-found-404/);
+  const b = run(['Server Action "40d650713d088e2cf3a250dc2a0b7835251e498bcb" was not found on the server.']);
+  assert.match(b.stdout, /fix\/nextjs\/failed-to-find-server-action/);
 });
 
 const W = '"use client";\nimport { useEffect } from "react";\n';
