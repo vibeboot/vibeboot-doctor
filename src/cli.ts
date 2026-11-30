@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.15";
+const VERSION = "0.1.16";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -248,6 +248,30 @@ export function findParsedWebhookBodies(text: string, rel = ""): { line: number;
   }
   return hits;
 }
+/* PrismaClient made more than once (fix page /fix/prisma/p2024-pool-timeout). Each PrismaClient has its own connection pool (Prisma
+ * docs, Database connections), so a client per request, or one per file, runs the database out of connections: P2024 "Timed out fetching
+ * a new connection from the connection pool" or "too many clients already". Checked Nov 30, 2026 on next 16.4.5 + @prisma/client 6.19.3:
+ * in next dev, 3 saves of a lib/db.ts with a plain new PrismaClient() made 4 clients (editing the route that imports it made none), and
+ * with the globalThis cache 3 saves made 0 more. Comments and strings are ignored. Returns every new PrismaClient( with
+ * local = declared with const/let/var inside a block (a function body), and cached = the file reads global or globalThis, keeps clients
+ * in a Map or WeakMap, or uses the D1 adapter. */
+export function findPrismaClients(text: string): { line: number; local: boolean; cached: boolean }[] {
+  const code = blankNonCode(text);
+  const hits: { line: number; local: boolean; cached: boolean }[] = [];
+  // globalThis / global singletons, clients kept in a Map or WeakMap (say one per Cloudflare binding), and D1 (no connection pool)
+  const cached = /\bglobal(?:This)?\b|\bnew\s+(?:Weak)?Map\b|\bPrismaD1\b/.test(code);
+  const re = /\bnew\s+PrismaClient\s*\(/g;
+  for (let m; (m = re.exec(code)); ) {
+    const before = code.slice(0, m.index);
+    let depth = 0;
+    for (const ch of before) { if (ch === "{") depth++; else if (ch === "}") depth = Math.max(0, depth - 1); }
+    const local = depth > 0 && /\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*(?::[^=;]+)?=\s*$/.test(before);
+    hits.push({ line: before.split("\n").length, local, cached });
+  }
+  return hits;
+}
+/** Seeds and one off scripts run in their own process, so their own client is fine. */
+export const isScriptFile = (rel: string) => /(?:^|\/)(?:prisma|scripts?)\/|(?:^|\/)seed\.[cm]?[jt]s$/.test(rel);
 export const isTestFile = (rel: string) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 export const isClientFile = (text: string) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
 function sourceFiles(root: string, max = 4000): string[] {
@@ -314,6 +338,7 @@ function projectMode(dir: string, json: boolean) {
   const shortAi: string[] = [], edgeAi: string[] = [], textLoops: string[] = [];
   const priceIds: string[] = [];
   const rawBody: { at: string; why: string }[] = [];
+  const prismaLocal: string[] = [], prismaFiles: { at: string; cached: boolean }[] = [];
   for (const f of sourceFiles(abs)) {
     let t: string | null = null;
     try { if (fs.statSync(path.join(abs, f)).size <= 512_000) t = readIf(path.join(abs, f)); } catch { /* unreadable */ }
@@ -321,6 +346,10 @@ function projectMode(dir: string, json: boolean) {
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
     if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
+    if (t.includes("PrismaClient") && !isTestFile(f) && !isScriptFile(f)) for (const h of findPrismaClients(t)) {
+      if (h.local) prismaLocal.push(`${f}:${h.line}`);
+      else if (!prismaFiles.some((p) => p.at.startsWith(`${f}:`))) prismaFiles.push({ at: `${f}:${h.line}`, cached: h.cached });
+    }
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}…)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -341,6 +370,12 @@ function projectMode(dir: string, json: boolean) {
 
   if (priceIds.length) findings.push({ severity: "info", title: `Stripe price id written into code: ${where(priceIds)}`, detail: "Test mode and live mode are separate in Stripe, so a test price_ id in code fails in production with No such price (a similar object exists in test mode), and checkout breaks for every buyer. Fine only if this exact id is a live price used nowhere else.", fix: ["Read the id from an env var instead, e.g. process.env.STRIPE_PRICE_ID, with the test id in .env.local and the live id on your host", "Copy the product to live mode in the Stripe Dashboard and use the new live price_ id there", "Check one: stripe prices retrieve price_... (add --live for the live key)"], file: priceIds[0].split(":")[0], url: ref("/fix/stripe/no-such-price") });
 
+  const p2024 = ref("/fix/prisma/p2024-pool-timeout");
+  const prismaFix = ["Create the client once in lib/db.ts: const g = globalThis as unknown as { prisma?: PrismaClient }; export const db = g.prisma ?? new PrismaClient(); if (process.env.NODE_ENV !== \"production\") g.prisma = db", "Import db from that file everywhere instead of calling new PrismaClient()"];
+  if (prismaLocal.length) findings.push({ severity: "warn", title: `new PrismaClient() inside a function: ${where(prismaLocal)}`, detail: "This makes a new client, with its own connection pool, every time the function runs, so every request in a route handler or server action opens more database connections. Under real traffic that ends in P2024 Timed out fetching a new connection from the connection pool, or too many clients already.", fix: prismaFix, file: prismaLocal[0].split(":")[0], url: p2024 });
+  if (prismaFiles.length > 1) findings.push({ severity: "info", title: `PrismaClient created in ${prismaFiles.length} files: ${where(prismaFiles.map((p) => p.at))}`, detail: "Each PrismaClient has its own connection pool, so the app holds one pool per file against the same database connection limit.", fix: prismaFix, file: prismaFiles[0].at.split(":")[0], url: p2024 });
+  const uncached = prismaFiles.filter((p) => !p.cached);
+  if (stack.includes("Next.js") && uncached.length) findings.push({ severity: "info", title: `PrismaClient without the globalThis cache: ${where(uncached.map((p) => p.at))}`, detail: "In next dev every save of this file runs it again and makes another client with its own pool (checked on Next.js 16.4.5 with Prisma 6.19.3: 3 saves made 3 more clients; with the cache, none). Production builds run it once, but a long dev session can hit P2024 or too many clients already.", fix: prismaFix.slice(0, 1), file: uncached[0].at.split(":")[0], url: p2024 });
   if (rawBody.length) findings.push({ severity: "warn", title: `Stripe webhook verified against a parsed body: ${where(rawBody.map((r) => r.at))}`, detail: `constructEvent gets ${rawBody[0].why}. Stripe signs the exact bytes it sent, so every event fails with No signatures found matching the expected signature (or Webhook payload must be provided as a string or a Buffer, or Body is unusable), the route returns 400 and no subscription is ever saved (checked with stripe 23.0.0).`, fix: ["Read the body once as text: const body = await req.text(), then stripe.webhooks.constructEvent(body, signature, secret)", "Don't call req.json() before it; use event.data.object after verification instead", "Pages Router: export const config = { api: { bodyParser: false } } and pass the raw Buffer"], file: rawBody[0].at.split(":")[0], url: ref("/fix/stripe/missing-raw-body") });
 
   // middleware.ts on Next.js 16

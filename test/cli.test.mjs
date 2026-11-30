@@ -447,3 +447,57 @@ test("no parsed body warning for raw text or Buffer bodies, comments, strings, t
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(JSON.parse(r.stdout).findings.filter((x) => /parsed body/.test(x.title)), []);
 });
+
+const PRISMA_PKG = JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" }, scripts: { build: "prisma generate && next build" } });
+const SINGLETON = "import { PrismaClient } from \"@prisma/client\";\nconst g = globalThis as unknown as { prisma?: PrismaClient };\nexport const db = g.prisma ?? new PrismaClient();\nif (process.env.NODE_ENV !== \"production\") g.prisma = db;\n";
+test("PrismaClient per request is a warning; several files and no globalThis cache are notes (P2024 too many connections)", () => {
+  const dir = nested({
+    "package.json": PRISMA_PKG,
+    "src/app/api/users/route.ts": "import { PrismaClient } from \"@prisma/client\";\nexport async function GET() {\n  const prisma = new PrismaClient();\n  return Response.json(await prisma.user.findMany());\n}\n",
+    "src/app/actions.ts": "\"use server\";\nimport { PrismaClient } from \"@prisma/client\";\nexport async function save(name: string) {\n  const db: PrismaClient = new PrismaClient();\n  await db.user.create({ data: { name } });\n}\n",
+    "src/lib/db.ts": "import { PrismaClient } from \"@prisma/client\";\nexport const db = new PrismaClient();\n",
+    "src/lib/other.ts": "import { PrismaClient } from \"@prisma/client\";\n\nexport const prisma = new PrismaClient({ log: [\"error\"] });\n",
+  });
+  const r = run([dir, "--json"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const all = JSON.parse(r.stdout).findings;
+  const w = all.filter((x) => /new PrismaClient\(\) inside a function/.test(x.title));
+  assert.equal(w.length, 1, r.stdout);
+  assert.equal(w[0].severity, "warn");
+  assert.match(w[0].title, /src\/app\/api\/users\/route\.ts:3/);
+  assert.match(w[0].title, /src\/app\/actions\.ts:4/);
+  assert.match(w[0].url, /fix\/prisma\/p2024-pool-timeout/);
+  const files = all.filter((x) => /PrismaClient created in 2 files/.test(x.title));
+  assert.equal(files.length, 1, r.stdout);
+  assert.equal(files[0].severity, "info");
+  assert.match(files[0].title, /src\/lib\/db\.ts:2; src\/lib\/other\.ts:3/);
+  const cache = all.filter((x) => /without the globalThis cache/.test(x.title));
+  assert.equal(cache.length, 1, r.stdout);
+  assert.equal(cache[0].severity, "info");
+  const t = run([dir]);
+  assert.match(t.stdout, /WARN\s+new PrismaClient\(\) inside a function/);
+});
+
+test("no PrismaClient findings for the globalThis singleton, factories, comments, strings, tests, seeds and scripts", () => {
+  const dir = nested({
+    "package.json": PRISMA_PKG,
+    "src/lib/db.ts": SINGLETON + "// never: const prisma = new PrismaClient() in a handler\n",
+    "src/lib/doc.ts": "export const wrong = \"export async function GET() { const prisma = new PrismaClient() }\";\n",
+    "tests/db.test.ts": "import { PrismaClient } from \"@prisma/client\";\nit(\"x\", () => { const prisma = new PrismaClient(); void prisma; });\n",
+    "prisma/seed.ts": "import { PrismaClient } from \"@prisma/client\";\nasync function main() { const prisma = new PrismaClient(); await prisma.$disconnect(); }\nmain();\n",
+    "scripts/backfill.ts": "import { PrismaClient } from \"@prisma/client\";\nasync function main() { const prisma = new PrismaClient(); void prisma; }\nmain();\n",
+  });
+  const r = run([dir, "--json"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout).findings.filter((x) => /PrismaClient/.test(x.title)), []);
+  // a factory function behind the globalThis cache is one client, not one per call
+  const f = nested({ "package.json": PRISMA_PKG, "src/lib/db.ts": "import { PrismaClient } from \"@prisma/client\";\nconst createClient = () => new PrismaClient({ log: [\"error\"] });\nfunction make() { return new PrismaClient(); }\nconst g = globalThis as unknown as { p?: PrismaClient };\nexport const db = g.p ?? (process.env.X ? make() : createClient());\nif (process.env.NODE_ENV !== \"production\") g.p = db;\n" });
+  const r2 = run([f, "--json"]);
+  assert.equal(r2.status, 0, r2.stdout + r2.stderr);
+  assert.deepEqual(JSON.parse(r2.stdout).findings.filter((x) => /PrismaClient/.test(x.title)), []);
+  // Cloudflare D1 adapter with one client per binding in a WeakMap (our own demo's db.ts)
+  const d1 = nested({ "package.json": PRISMA_PKG, "src/lib/db.ts": "import { PrismaClient } from \"@prisma/client\";\nimport { PrismaD1 } from \"@prisma/adapter-d1\";\nconst clients = new WeakMap<object, PrismaClient>();\nexport function getDb(binding: object) {\n  let client = clients.get(binding);\n  if (!client) {\n    client = new PrismaClient({ adapter: new PrismaD1(binding as never) });\n    clients.set(binding, client);\n  }\n  return client;\n}\n" });
+  const r3 = run([d1, "--json"]);
+  assert.equal(r3.status, 0, r3.stdout + r3.stderr);
+  assert.deepEqual(JSON.parse(r3.stdout).findings.filter((x) => /PrismaClient/.test(x.title)), []);
+});
