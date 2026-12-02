@@ -22,6 +22,7 @@ Node 18 or newer. No dependencies. It runs offline, uploads nothing, and never p
 | Secret keys behind `NEXT_PUBLIC_` (Stripe, OpenAI, Anthropic, database URLs and more) in your `.env*` files | Next.js ships every `NEXT_PUBLIC_` value to the browser |
 | `.env` files committed to git, or missing from `.gitignore` | One `git add .` and your keys are public |
 | `NEXT_PUBLIC_` values destructured from `process.env` (`const { NEXT_PUBLIC_API_URL } = process.env`) in your source files | Next.js only inlines `process.env.NEXT_PUBLIC_NAME` written out in full, so these are `undefined` in the browser |
+| Env vars without `NEXT_PUBLIC_` (`process.env.OPENAI_API_KEY`) read in a `"use client"` file (keys from the `env` option in `next.config` are allowed) | Only `NEXT_PUBLIC_`, `NODE_ENV` and `next.config` `env` keys reach the browser, so anything else is `undefined` there (checked on Next.js 16.4.5). Secrets should stay on the server, not get a `NEXT_PUBLIC_` prefix |
 | AI SDK streaming routes (`streamText` and friends) with `export const maxDuration` under 60 seconds or `runtime = "edge"` | Vercel counts streaming time, so long answers stop halfway; Edge must start responding within 25 seconds |
 | `for await` loops over `streamText(...).textStream` in a file with no `onError` | `textStream` skips error parts, so a wrong API key, no credits (OpenAI 429 `insufficient_quota`) or an outage ends as a blank answer and your `catch` never runs |
 | Stripe `price_` ids written into code as a whole string (test files skipped) | Test mode and live mode are separate, so a test price id fails in production with `No such price` and checkout breaks |
@@ -55,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@4f50cd0658a3e61c9aadbb6715bf22120c300ac5 # v0.1.17
+      - uses: vibeboot/vibeboot-doctor@0a5bd0d59301a439546aab4a11ac04b975d7a4eb # v0.1.18
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
