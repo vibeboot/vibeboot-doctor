@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.17";
+const VERSION = "0.1.18";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -160,6 +160,47 @@ export function findEnvDestructures(text: string): { line: number; names: string
     if (names.length) hits.push({ line: code.slice(0, m.index).split("\n").length, names });
   }
   return hits;
+}
+/* Server only env vars read in a "use client" file (fix page /fix/nextjs/next-public-env-undefined, cause "The name has no
+ * NEXT_PUBLIC_ prefix"). Reproduced Dec 2, 2026 on next 16.4.5 (next build, Turbopack): in a "use client" component
+ * process.env.STRIPE_PUBLISHABLE_KEY was undefined in Chromium and WebKit while NEXT_PUBLIC_SITE, NODE_ENV and a key from
+ * next.config env all had their values. Next.js only copies those into the browser bundle. Comments and strings are ignored. */
+export const CLIENT_ENV_OK = (name: string) => /^(?:NEXT_PUBLIC_|__NEXT)/.test(name) || ["NODE_ENV", "NEXT_RUNTIME", "NEXT_DEPLOYMENT_ID", "TURBOPACK"].includes(name);
+export function findServerEnvReads(text: string, allowed: Set<string> = new Set()): { line: number; names: string[] }[] {
+  const code = blankNonCode(text);
+  const byLine = new Map<number, string[]>();
+  const add = (index: number, name: string) => {
+    if (!name || CLIENT_ENV_OK(name) || allowed.has(name)) return;
+    const line = code.slice(0, index).split("\n").length;
+    const l = byLine.get(line) ?? []; if (!l.includes(name)) l.push(name); byLine.set(line, l);
+  };
+  const dot = /\bprocess\.env\s*\??\.\s*([A-Za-z_$][\w$]*)/g;
+  for (let m; (m = dot.exec(code)); ) add(m.index, m[1]);
+  const des = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*process\.env\b(?!\s*\??\.)/g;
+  for (let m; (m = des.exec(code)); ) for (const part of m[1].split(",")) {
+    const key = part.split(/[:=]/)[0].trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) add(m.index, key);
+  }
+  return [...byLine].sort((a, b) => a[0] - b[0]).map(([line, names]) => ({ line, names }));
+}
+/** Keys from next.config env: { ... } are copied into the browser bundle too. unknown = env is set in a way we can't read
+ * (a variable, a spread, a function), so the check stays quiet rather than guess. */
+export function nextConfigEnvKeys(text: string): { keys: Set<string>; unknown: boolean } {
+  const keys = new Set<string>();
+  const m = /(?:^|[{,\s])env\s*(:|,|\})/m.exec(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, ""));
+  if (!m) return { keys, unknown: false };
+  const t = text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
+  if (m[1] !== ":") return { keys, unknown: true };
+  let i = m.index + m[0].length; while (/\s/.test(t[i] ?? "")) i++;
+  if (t[i] !== "{") return { keys, unknown: true };
+  let depth = 0, j = i;
+  for (; j < t.length; j++) { if (t[j] === "{") depth++; else if (t[j] === "}" && --depth === 0) break; }
+  const body = t.slice(i + 1, j);
+  if (/\.\.\./.test(body)) return { keys, unknown: true };
+  let d = 0, top = "";
+  for (const ch of body) { if ("{[(".includes(ch)) d++; else if ("}])".includes(ch)) d--; else if (d === 0) top += ch; }
+  for (const k of top.matchAll(/(?:^|,)\s*["'`]?([A-Za-z_$][\w$]*)["'`]?\s*(?=[:,]|$)/g)) keys.add(k[1]);
+  return { keys, unknown: false };
 }
 /* AI streaming routes on Vercel (fix page /fix/nextjs/ai-sdk-stream-timeout, checked Nov 19, 2026 against the Vercel and AI SDK docs):
  * the function's max duration includes the time spent streaming, so `export const maxDuration = 30` (the AI SDK examples) ends long
@@ -339,11 +380,16 @@ function projectMode(dir: string, json: boolean) {
   const priceIds: string[] = [];
   const rawBody: { at: string; why: string }[] = [];
   const prismaLocal: string[] = [], prismaFiles: { at: string; cached: boolean }[] = [];
+  const serverEnvInClient: { at: string; names: string[] }[] = [];
+  const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n) => fs.existsSync(path.join(abs, n)));
+  const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
+  const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
   for (const f of sourceFiles(abs)) {
     let t: string | null = null;
     try { if (fs.statSync(path.join(abs, f)).size <= 512_000) t = readIf(path.join(abs, f)); } catch { /* unreadable */ }
     if (t == null) continue;
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
+    if (cfgEnv && !cfgEnv.unknown && t.includes("process") && !isTestFile(f) && isClientFile(t)) for (const h of findServerEnvReads(t, cfgEnv.keys)) serverEnvInClient.push({ at: `${f}:${h.line} (${h.names.join(", ")})`, names: h.names });
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
     if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
     if (t.includes("PrismaClient") && !isTestFile(f) && !isScriptFile(f)) for (const h of findPrismaClients(t)) {
@@ -361,6 +407,13 @@ function projectMode(dir: string, json: boolean) {
   const where = (l: string[]) => l.slice(0, 3).join("; ") + (l.length > 3 ? `; and ${l.length - 3} more` : "");
   if (client.length) findings.push({ severity: "warn", title: `NEXT_PUBLIC_ destructured from process.env in a client file: ${where(client)}`, detail: "Next.js only swaps in NEXT_PUBLIC_ values written out as process.env.NEXT_PUBLIC_NAME. Destructured like this, the value is undefined in the browser (checked on Next.js 16.4.5 with Turbopack and webpack).", fix: envFix, file: client[0].split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
   if (server.length) findings.push({ severity: "info", title: `NEXT_PUBLIC_ destructured from process.env: ${where(server)}`, detail: "Fine in server only code, but if this file is ever imported by a \"use client\" component the value is undefined in the browser. Next.js only swaps in values written out as process.env.NEXT_PUBLIC_NAME.", fix: envFix.slice(0, 1), file: server[0].split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
+  if (serverEnvInClient.length) {
+    const names = [...new Set(serverEnvInClient.flatMap((h) => h.names))];
+    const secret = names.some((n) => /KEY|SECRET|TOKEN|PASSWORD|PASS|PRIVATE|CREDENTIAL|DATABASE_URL|_DSN$/i.test(n) && !/PUBLISHABLE/i.test(n));
+    const keep = "If it's a secret (API key, token, password, database URL), keep it on the server: read it in a route handler, server action or server component and pass only the result to this component. Don't add NEXT_PUBLIC_ to a secret, that ships it to every visitor";
+    const pub = "If it's safe to show anyone (a site URL, a Stripe publishable key), rename it to NEXT_PUBLIC_ in .env and on your host, write it out as process.env.NEXT_PUBLIC_NAME, then rebuild";
+    findings.push({ severity: "warn", title: `Server only env var read in a client file: ${where(serverEnvInClient.map((h) => h.at))}`, detail: "Next.js only copies NEXT_PUBLIC_ variables, NODE_ENV and keys from the env option in next.config into the browser bundle. Anything else read in a \"use client\" file is undefined in the browser, so the code silently falls back or breaks (checked on Next.js 16.4.5).", fix: secret ? [keep, pub] : [pub, keep], file: serverEnvInClient[0].at.split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
+  }
   // AI SDK streaming routes that Vercel will cut off early
   const aiUrl = ref("/fix/nextjs/ai-sdk-stream-timeout");
   if (shortAi.length) findings.push({ severity: "info", title: `Short maxDuration on an AI streaming route: ${where(shortAi)}`, detail: "On Vercel the time limit includes every second spent streaming the answer, so a long reply from a reasoning model or a tool calling loop stops halfway once this many seconds pass, and useChat can throw Connection closed. With Fluid compute the default is already 300 seconds on every plan, so this line lowers it.", fix: ["Raise it, e.g. export const maxDuration = 300 (the most Hobby allows; Pro and Enterprise go up to 800, or 1800 in beta)", "Or delete the line to get your project's default", "Redeploy, then check the seconds in any \"Task timed out after N seconds\" log line"], file: shortAi[0].split(":")[0], url: aiUrl });

@@ -1793,7 +1793,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.17";
+var VERSION = "0.1.18";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -1959,6 +1959,51 @@ function findEnvDestructures(text) {
     if (names.length) hits.push({ line: code.slice(0, m.index).split("\n").length, names });
   }
   return hits;
+}
+var CLIENT_ENV_OK = (name) => /^(?:NEXT_PUBLIC_|__NEXT)/.test(name) || ["NODE_ENV", "NEXT_RUNTIME", "NEXT_DEPLOYMENT_ID", "TURBOPACK"].includes(name);
+function findServerEnvReads(text, allowed = /* @__PURE__ */ new Set()) {
+  const code = blankNonCode(text);
+  const byLine = /* @__PURE__ */ new Map();
+  const add = (index, name) => {
+    if (!name || CLIENT_ENV_OK(name) || allowed.has(name)) return;
+    const line = code.slice(0, index).split("\n").length;
+    const l = byLine.get(line) ?? [];
+    if (!l.includes(name)) l.push(name);
+    byLine.set(line, l);
+  };
+  const dot = /\bprocess\.env\s*\??\.\s*([A-Za-z_$][\w$]*)/g;
+  for (let m; m = dot.exec(code); ) add(m.index, m[1]);
+  const des = /\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*process\.env\b(?!\s*\??\.)/g;
+  for (let m; m = des.exec(code); ) for (const part of m[1].split(",")) {
+    const key = part.split(/[:=]/)[0].trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) add(m.index, key);
+  }
+  return [...byLine].sort((a, b) => a[0] - b[0]).map(([line, names]) => ({ line, names }));
+}
+function nextConfigEnvKeys(text) {
+  const keys = /* @__PURE__ */ new Set();
+  const m = /(?:^|[{,\s])env\s*(:|,|\})/m.exec(text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, ""));
+  if (!m) return { keys, unknown: false };
+  const t = text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "");
+  if (m[1] !== ":") return { keys, unknown: true };
+  let i = m.index + m[0].length;
+  while (/\s/.test(t[i] ?? "")) i++;
+  if (t[i] !== "{") return { keys, unknown: true };
+  let depth = 0, j = i;
+  for (; j < t.length; j++) {
+    if (t[j] === "{") depth++;
+    else if (t[j] === "}" && --depth === 0) break;
+  }
+  const body = t.slice(i + 1, j);
+  if (/\.\.\./.test(body)) return { keys, unknown: true };
+  let d = 0, top = "";
+  for (const ch of body) {
+    if ("{[(".includes(ch)) d++;
+    else if ("}])".includes(ch)) d--;
+    else if (d === 0) top += ch;
+  }
+  for (const k of top.matchAll(/(?:^|,)\s*["'`]?([A-Za-z_$][\w$]*)["'`]?\s*(?=[:,]|$)/g)) keys.add(k[1]);
+  return { keys, unknown: false };
 }
 var AI_CALL = /\b(?:streamText|streamObject|streamUI|generateText|generateObject)\s*\(|\.(?:toUIMessageStreamResponse|toDataStreamResponse|toTextStreamResponse)\s*\(|from\s*["'](?:ai|@ai-sdk\/[\w-]+)["']/;
 var isSegmentFile = (rel) => /(?:^|\/)app\/(?:.*\/)?(?:route|page|layout)\.(?:tsx?|jsx?|mjs)$/.test(rel);
@@ -2126,6 +2171,10 @@ function projectMode(dir, json) {
   const priceIds = [];
   const rawBody = [];
   const prismaLocal = [], prismaFiles = [];
+  const serverEnvInClient = [];
+  const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n2) => fs.existsSync(path.join(abs, n2)));
+  const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
+  const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
   for (const f of sourceFiles(abs)) {
     let t = null;
     try {
@@ -2134,6 +2183,7 @@ function projectMode(dir, json) {
     }
     if (t == null) continue;
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
+    if (cfgEnv && !cfgEnv.unknown && t.includes("process") && !isTestFile(f) && isClientFile(t)) for (const h of findServerEnvReads(t, cfgEnv.keys)) serverEnvInClient.push({ at: `${f}:${h.line} (${h.names.join(", ")})`, names: h.names });
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
     if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
     if (t.includes("PrismaClient") && !isTestFile(f) && !isScriptFile(f)) for (const h of findPrismaClients(t)) {
@@ -2151,6 +2201,13 @@ function projectMode(dir, json) {
   const where = (l) => l.slice(0, 3).join("; ") + (l.length > 3 ? `; and ${l.length - 3} more` : "");
   if (client.length) findings.push({ severity: "warn", title: `NEXT_PUBLIC_ destructured from process.env in a client file: ${where(client)}`, detail: "Next.js only swaps in NEXT_PUBLIC_ values written out as process.env.NEXT_PUBLIC_NAME. Destructured like this, the value is undefined in the browser (checked on Next.js 16.4.5 with Turbopack and webpack).", fix: envFix, file: client[0].split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
   if (server.length) findings.push({ severity: "info", title: `NEXT_PUBLIC_ destructured from process.env: ${where(server)}`, detail: 'Fine in server only code, but if this file is ever imported by a "use client" component the value is undefined in the browser. Next.js only swaps in values written out as process.env.NEXT_PUBLIC_NAME.', fix: envFix.slice(0, 1), file: server[0].split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
+  if (serverEnvInClient.length) {
+    const names = [...new Set(serverEnvInClient.flatMap((h) => h.names))];
+    const secret = names.some((n2) => /KEY|SECRET|TOKEN|PASSWORD|PASS|PRIVATE|CREDENTIAL|DATABASE_URL|_DSN$/i.test(n2) && !/PUBLISHABLE/i.test(n2));
+    const keep = "If it's a secret (API key, token, password, database URL), keep it on the server: read it in a route handler, server action or server component and pass only the result to this component. Don't add NEXT_PUBLIC_ to a secret, that ships it to every visitor";
+    const pub = "If it's safe to show anyone (a site URL, a Stripe publishable key), rename it to NEXT_PUBLIC_ in .env and on your host, write it out as process.env.NEXT_PUBLIC_NAME, then rebuild";
+    findings.push({ severity: "warn", title: `Server only env var read in a client file: ${where(serverEnvInClient.map((h) => h.at))}`, detail: 'Next.js only copies NEXT_PUBLIC_ variables, NODE_ENV and keys from the env option in next.config into the browser bundle. Anything else read in a "use client" file is undefined in the browser, so the code silently falls back or breaks (checked on Next.js 16.4.5).', fix: secret ? [keep, pub] : [pub, keep], file: serverEnvInClient[0].at.split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
+  }
   const aiUrl = ref("/fix/nextjs/ai-sdk-stream-timeout");
   if (shortAi.length) findings.push({ severity: "info", title: `Short maxDuration on an AI streaming route: ${where(shortAi)}`, detail: "On Vercel the time limit includes every second spent streaming the answer, so a long reply from a reasoning model or a tool calling loop stops halfway once this many seconds pass, and useChat can throw Connection closed. With Fluid compute the default is already 300 seconds on every plan, so this line lowers it.", fix: ["Raise it, e.g. export const maxDuration = 300 (the most Hobby allows; Pro and Enterprise go up to 800, or 1800 in beta)", "Or delete the line to get your project's default", 'Redeploy, then check the seconds in any "Task timed out after N seconds" log line'], file: shortAi[0].split(":")[0], url: aiUrl });
   if (edgeAi.length) findings.push({ severity: "info", title: `Edge runtime on an AI streaming route: ${where(edgeAi)}`, detail: "On Vercel an Edge function has to start its response within 25 seconds, so a slow first token from the model fails before anything streams. Node.js functions get the full duration.", fix: ['Remove export const runtime = "edge" unless something in this route needs Edge', "Then set export const maxDuration if you need more than your project's default"], file: edgeAi[0].split(":")[0], url: aiUrl });
@@ -2233,16 +2290,19 @@ main().then((c2) => process.exit(c2), (e) => {
   process.exit(2);
 });
 export {
+  CLIENT_ENV_OK,
   blankNonCode,
   findAiRouteLimits,
   findEnvDestructures,
   findParsedWebhookBodies,
   findPrismaClients,
+  findServerEnvReads,
   findStripePriceIds,
   findTextStreamLoops,
   isClientFile,
   isScriptFile,
   isSegmentFile,
   isTestFile,
+  nextConfigEnvKeys,
   stripComments
 };

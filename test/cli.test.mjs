@@ -510,3 +510,56 @@ test("no PrismaClient findings for the globalThis singleton, factories, comments
   assert.equal(r3.status, 0, r3.stdout + r3.stderr);
   assert.deepEqual(JSON.parse(r3.stdout).findings.filter((x) => /PrismaClient/.test(x.title)), []);
 });
+
+// Server only env vars in "use client" files (reproduced Dec 2, 2026 on next 16.4.5: undefined in the browser)
+const envWarn = (dir) => JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /Server only env var/.test(x.title));
+test("server only env var read in a \"use client\" file is a WARN with file:line, secrets get the keep it on the server fix first", () => {
+  const dir = nested({
+    "package.json": PKG,
+    "src/app/chat.tsx": W + "const key = process.env.OPENAI_API_KEY;\nconst { STRIPE_SECRET_KEY, NEXT_PUBLIC_OK, NODE_ENV } = process.env;\nexport default function C() { return null; }\n",
+    "node_modules/x/index.js": '"use client";\nconst a = process.env.SOME_SECRET;\n',
+  });
+  const r = run([dir]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /WARN\s+Server only env var read in a client file: src\/app\/chat\.tsx:3 \(OPENAI_API_KEY\); src\/app\/chat\.tsx:4 \(STRIPE_SECRET_KEY\)/);
+  assert.match(r.stdout, /fix\/nextjs\/next-public-env-undefined/);
+  assert.doesNotMatch(r.stdout, /node_modules|SOME_SECRET/);
+  const f = envWarn(dir);
+  assert.equal(f.length, 1);
+  assert.doesNotMatch(f[0].title, /NEXT_PUBLIC_OK|NODE_ENV/);
+  assert.equal(f[0].severity, "warn");
+  assert.match(f[0].fix[0], /keep it on the server/);
+  assert.match(f[0].fix[0], /Don't add NEXT_PUBLIC_ to a secret/);
+});
+
+test("a publishable key gets the rename to NEXT_PUBLIC_ fix first", () => {
+  const dir = nested({ "package.json": PKG, "src/components/pay.tsx": W + "const pk = process.env?.STRIPE_PUBLISHABLE_KEY;\n" });
+  const f = envWarn(dir);
+  assert.equal(f.length, 1);
+  assert.match(f[0].title, /src\/components\/pay\.tsx:3 \(STRIPE_PUBLISHABLE_KEY\)/);
+  assert.match(f[0].fix[0], /rename it to NEXT_PUBLIC_/);
+});
+
+test("server only env vars are fine in server files, tests, comments, strings and next.config env keys", () => {
+  const ok = nested({
+    "package.json": PKG,
+    "next.config.ts": "// env: { NOT_THIS: 1 }\nconst config = { reactStrictMode: true, env: { APP_VERSION: process.env.npm_package_version, \"BUILD_ID\": \"x\", nested: { NO: 1 } } };\nexport default config;\n",
+    "src/app/a.tsx": W + "const v = process.env.APP_VERSION;\nconst b = process.env.BUILD_ID;\nconst n = process.env.NODE_ENV;\nconst p = process.env.NEXT_PUBLIC_SITE_URL;\n// process.env.SECRET_IN_COMMENT\nconst s = \"process.env.SECRET_IN_STRING\";\n",
+    "src/lib/server.ts": "export const key = process.env.OPENAI_API_KEY;\n",
+    "src/app/a.test.tsx": W + "const k = process.env.TEST_ONLY;\n",
+    "tests/x.tsx": W + "const k = process.env.TEST_ONLY2;\n",
+  });
+  assert.deepEqual(envWarn(ok), []);
+  // nested keys are not top level env keys, so NO is still flagged
+  const nestedKey = nested({ "package.json": PKG, "next.config.ts": "export default { env: { A: \"1\", nested: { NO: 1 } } };\n", "src/app/b.tsx": W + "const x = process.env.A + process.env.NO;\n" });
+  const g = envWarn(nestedKey);
+  assert.equal(g.length, 1);
+  assert.match(g[0].title, /b\.tsx:3 \(NO\)$/);
+});
+
+test("next.config env set from a variable or spread keeps the check quiet instead of guessing", () => {
+  for (const cfg of ["const env = { A: \"1\" };\nexport default { env };\n", "const shared = {};\nexport default { env: { ...shared } };\n", "export default { env: loadEnv() };\n"]) {
+    const dir = nested({ "package.json": PKG, "next.config.mjs": cfg, "src/app/c.tsx": W + "const x = process.env.A;\n" });
+    assert.deepEqual(envWarn(dir), [], cfg);
+  }
+});
