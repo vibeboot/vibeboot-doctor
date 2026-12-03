@@ -1175,6 +1175,19 @@ export async function customerFor(user: { id: string; email: string; stripeCusto
     prodOnly: true
   },
   {
+    id: "portal-no-configuration",
+    quick: "save the Customer portal settings in this mode",
+    name: "No configuration provided (Stripe billing portal)",
+    where: "server log",
+    looksLike: "StripeInvalidRequestError: No configuration provided and your test mode default configuration has not been created. Provide a configuration or create your default by saving your customer portal settings in test mode at https://dashboard.stripe.com/test/settings/billing/portal.",
+    match: ["default configuration has not been created", "no configuration provided", "settings/billing/portal", "customer portal settings", "billingportal.sessions.create", "billing_portal/sessions", "billing portal", "customer portal"],
+    means: "Stripe can't open a Customer Portal session until the portal has a configuration: what customers may do there (cancel, switch plans, update their card, see invoices). The Dashboard creates the default configuration the first time you click Save on Settings, Billing, Customer portal. Live mode and every sandbox keep their own portal settings, so saving them in one doesn't help the others. Until then billingPortal.sessions.create fails with a 400 StripeInvalidRequestError (err.code is empty, so match the message) and your Manage billing button breaks. Your code is usually fine.",
+    causes: ["The Customer portal settings page was never saved in test mode, or in the sandbox your key belongs to", "You saved it in test mode, then switched to sk_live_ keys. Live mode has its own settings, and the error then says live mode", "A new sandbox was made for staging or CI, and sandboxes don't copy portal settings"],
+    fix: ["Open Settings, Billing, Customer portal in the Dashboard, in the same mode as your secret key, choose what customers can do and click Save. The error links straight to it (/test/settings/billing/portal for test, /settings/billing/portal for live). No code change is needed", "Not sure which mode your key is in? sk_test_ or rk_test_ is test mode or a sandbox, sk_live_ or rk_live_ is live mode", "Want customers to switch plans? Add the products and prices they can switch to on the same page", "Before launch, save the portal again in live mode, and subscribe your live webhook endpoint to customer.subscription.updated and customer.subscription.deleted so cancellations made in the portal reach your database", "Create a fresh portal session on every click from a POST route and redirect to its url. The url is short lived, so never store or reuse it (code below)"],
+    code: { file: "src/app/api/stripe/portal/route.ts", body: 'import Stripe from "stripe";\nimport { NextResponse } from "next/server";\nimport { auth } from "@/auth";\nimport { db } from "@/lib/db";\n\nconst stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);\nconst appUrl = process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000";\n\n// Called by <form method="POST" action="/api/stripe/portal">.\n// The portal URL is short lived: make a new session on every click.\nexport async function POST() {\n  const session = await auth();\n  if (!session?.user?.id) return NextResponse.redirect(`${appUrl}/login`, 303);\n\n  const user = await db.user.findUnique({ where: { id: session.user.id } });\n  if (!user?.stripeCustomerId) return NextResponse.redirect(`${appUrl}/pricing`, 303);\n\n  try {\n    const portal = await stripe.billingPortal.sessions.create({\n      customer: user.stripeCustomerId,\n      return_url: `${appUrl}/dashboard`,\n    });\n    return NextResponse.redirect(portal.url, 303);\n  } catch (err) {\n    const notSetUp =\n      err instanceof Stripe.errors.StripeInvalidRequestError &&\n      err.message.includes("default configuration has not been created");\n    if (!notSetUp) throw err;\n    // Save Settings > Billing > Customer portal in this key\'s mode.\n    // Test mode, each sandbox and live mode keep separate settings.\n    console.error("Stripe Customer Portal not set up:", err.message);\n    return NextResponse.redirect(`${appUrl}/dashboard?billing=unavailable`, 303);\n  }\n}' },
+    prompt: "My Stripe Customer Portal button fails with 'No configuration provided and your test mode default configuration has not been created'. Find where this repo calls billingPortal.sessions.create. Make sure it runs in a POST route handler after checking the signed in user, uses the saved stripeCustomerId, creates a fresh session per click and redirects with 303, and logs a clear message (then sends the user back to the dashboard) when the portal isn't set up for the key's mode. Then give me a checklist: save the Customer portal settings in test mode and again in live mode, and subscribe the live webhook to customer.subscription.updated and customer.subscription.deleted. Never log or hardcode a secret key."
+  },
+  {
     id: "static-export",
     quick: "deploy the route to a server/runtime",
     name: "Static export can't run API routes",
@@ -1498,7 +1511,8 @@ var RULES = {
     "events-not-enabled": { file: HOOK, why: "checks the production endpoint is subscribed to every event type the handler switches on." },
     "stripe-listen": { file: HOOK, why: "uses the whsec_ that stripe listen prints, only for local forwarding." },
     "customer-mapping": { file: "stripe.mdc", why: "sets client_reference_id (or metadata.userId) on every Checkout Session." },
-    "no-such-price": { file: "stripe.mdc", why: "price ids live in server env vars, test keys stay in local and preview, and live keys only exist in production." }
+    "no-such-price": { file: "stripe.mdc", why: "price ids live in server env vars, test keys stay in local and preview, and live keys only exist in production." },
+    "portal-no-configuration": { file: "stripe.mdc", why: "sends users to the Customer Portal (billingPortal.sessions.create) from the server for plan changes, cancellation and invoices." }
   }
 };
 var LISTEN = "stripe listen --forward-to localhost:3000/api/stripe/webhook";
@@ -1528,6 +1542,7 @@ var STRIPE_VERIFY = {
   "timestamp-tolerance": { lines: ["date -u   # should match real UTC", ...LOCAL], expect: "Fresh events verify and return [200]. Don't raise the tolerance to make old payloads pass." },
   "customer-mapping": { lines: [LISTEN, ENV, "stripe trigger checkout.session.completed --add checkout_session:client_reference_id=<test-user-id>", "# the fixture is a one-time payment; also run one subscription checkout in test mode"], expect: "That test user's row gets the Stripe customer id, and a later subscription event finds the same user." },
   "no-such-price": { lines: ["stripe prices retrieve price_...   # with the same key your server uses; add --live for a live key", "stripe customers retrieve cus_...   # a saved stripeCustomerId"], expect: "Both return the object instead of resource_missing, and a checkout started from your deployed app opens the Stripe page." },
+  "portal-no-configuration": { lines: ["stripe billing_portal configurations list --is-default=true   # same key as your server; add --live for live mode", "stripe billing_portal sessions create --customer=cus_... --return-url=http://localhost:3000/dashboard"], expect: "The list shows a configuration with is_default true, and the session command prints a url on billing.stripe.com. Repeat with your live key before launch." },
   "static-export": { lines: PROD, expect: "curl gets 400 from your webhook function instead of 404 or 405, and the resent event shows a 200 delivery." }
 };
 var NOV9 = { on: "November 9, 2026", iso: "2026-11-09" };
@@ -1538,10 +1553,11 @@ var NOV20 = { on: "November 20, 2026", iso: "2026-11-20" };
 var NOV21 = { on: "November 21, 2026", iso: "2026-11-21" };
 var NOV23 = { on: "November 23, 2026", iso: "2026-11-23" };
 var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
+var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
-  stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21 },
+  stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
   nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30 }
 };
@@ -1793,7 +1809,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.18";
+var VERSION = "0.1.19";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);

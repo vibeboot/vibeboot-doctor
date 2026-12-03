@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 79 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 79 known fixes/);
+test("error mode knows all 80 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 80 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -301,6 +301,18 @@ test("Stripe No such price / No such customer (test and live mixed) matches the 
     assert.equal(r.status, 0, r.stdout);
     assert.match(r.stdout.split("\n").find((l) => /^1\. /.test(l)), /No such price \/ No such customer/, text);
     assert.match(r.stdout, /fix\/stripe\/no-such-price/);
+  }
+});
+
+test("Stripe Customer Portal \"No configuration provided\" (test or live mode) matches the billing portal fix first, not the Auth.js Configuration error", () => {
+  for (const text of [
+    "StripeInvalidRequestError: No configuration provided and your test mode default configuration has not been created. Provide a configuration or create your default by saving your customer portal settings in test mode at https://dashboard.stripe.com/test/settings/billing/portal.",
+    "No configuration provided and your live mode default configuration has not been created. Provide a configuration or create your default by saving your customer portal settings in live mode at https://dashboard.stripe.com/settings/billing/portal.",
+  ]) {
+    const r = run([text]);
+    assert.equal(r.status, 0, r.stdout);
+    assert.match(r.stdout.split("\n").find((l) => /^1\. /.test(l)), /No configuration provided \(Stripe billing portal\)/, text);
+    assert.match(r.stdout, /fix\/stripe\/portal-no-configuration/);
   }
 });
 
