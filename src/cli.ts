@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.19";
+const VERSION = "0.1.20";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -312,6 +312,45 @@ export function findPrismaClients(text: string): { line: number; local: boolean;
   return hits;
 }
 /** Seeds and one off scripts run in their own process, so their own client is fine. */
+/** Dependencies in package-lock.json with install scripts that package.json's allowScripts doesn't cover.
+ * npm 12 skips those scripts (npm 11.16 and newer only warn). Same rules as npm 12.2.3 (arborist script-allowed.js):
+ * a name only key (or pkg@*) covers every version, exact versions (pkg@1.2.3, pkg@1.2.3 || 1.2.4) cover only those,
+ * ranges like pkg@^1 and tags cover nothing, true and false both count as reviewed, bundled dependencies and optional
+ * packages for another os or cpu are skipped. The name comes from the registry URL in "resolved" when there is one,
+ * as npm does, so an npm: alias is checked under its real name. */
+export function findUncoveredInstallScripts(pkgText: string, lockText: string, platform: string = process.platform, arch: string = process.arch): { name: string; version: string }[] {
+  let pkg: { allowScripts?: unknown }, lock: { packages?: Record<string, { version?: string; resolved?: string; hasInstallScript?: boolean; os?: string[]; cpu?: string[]; link?: boolean; inBundle?: boolean }> };
+  try { pkg = JSON.parse(pkgText); lock = JSON.parse(lockText); } catch { return []; }
+  if (!lock || typeof lock.packages !== "object" || !lock.packages) return [];
+  const allow = pkg && typeof pkg.allowScripts === "object" && pkg.allowScripts && !Array.isArray(pkg.allowScripts) ? Object.keys(pkg.allowScripts as object) : [];
+  const fits = (list: string[] | undefined, v: string) => {
+    if (!Array.isArray(list) || !list.length) return true;
+    const neg = list.filter((x) => x.startsWith("!")).map((x) => x.slice(1)), pos = list.filter((x) => !x.startsWith("!"));
+    return !neg.includes(v) && (!pos.length || pos.includes(v));
+  };
+  const EXACT = /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
+  const covered = (name: string, version: string) => allow.some((k) => {
+    if (k === name) return true;
+    if (!k.startsWith(name + "@")) return false;
+    const spec = k.slice(name.length + 1).trim();
+    if (spec === "" || spec === "*") return true;
+    const alts = spec.split("||").map((x) => x.trim());
+    if (alts.length === 1) return spec === version; // npm compares a single pin as an exact string
+    return alts.every((x) => EXACT.test(x)) && alts.some((x) => x.replace(/^v/, "") === version);
+  });
+  const seen = new Map<string, string>();
+  for (const [key, e] of Object.entries(lock.packages)) {
+    if (!key || !e || !e.hasInstallScript || e.link || e.inBundle) continue;
+    const i = key.lastIndexOf("node_modules/"); if (i < 0) continue;
+    const reg = typeof e.resolved === "string" ? /^https?:\/\/[^/]+\/(.+)\/-\/[^/]+-(\d[^/]*)\.tgz(?:[?#].*)?$/.exec(e.resolved) : null;
+    const name = reg ? decodeURIComponent(reg[1]) : key.slice(i + "node_modules/".length);
+    const version = String(e.version ?? (reg ? reg[2] : ""));
+    if (!fits(e.os, platform) || !fits(e.cpu, arch)) continue;
+    if (!covered(name, version) && !seen.has(`${name}@${version}`)) seen.set(`${name}@${version}`, name);
+  }
+  return [...seen.entries()].map(([nv, name]) => ({ name, version: nv.slice(name.length + 1) })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export const isScriptFile = (rel: string) => /(?:^|\/)(?:prisma|scripts?)\/|(?:^|\/)seed\.[cm]?[jt]s$/.test(rel);
 export const isTestFile = (rel: string) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 export const isClientFile = (text: string) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
@@ -372,6 +411,27 @@ function projectMode(dir: string, json: boolean) {
     const exposed = (inGitRepo(abs) ? gitNotIgnored(abs, personal) : null)
       ?? personal.filter((n) => !gitignoreCovers(readIf(path.join(abs, ".gitignore")) ?? "", n));
     if (exposed.length) findings.push({ severity: "warn", title: `.gitignore doesn't cover ${exposed.join(", ")}`, detail: `${exposed.length === 1 ? "This is a personal Claude Code file" : "These are personal Claude Code files"} (your own permissions, allowed commands or notes), so one git add . would commit ${exposed.length === 1 ? "it" : "them"} for everyone.`, fix: [`Add ${exposed.join(" and ")} to .gitignore`, `Check with: git check-ignore -v ${exposed[0]}`], file: ".gitignore" });
+  }
+
+  // Dependency install scripts npm 12 will skip (allowScripts). Only with a package-lock.json, the file npm itself reads.
+  const lockText = readIf(path.join(abs, "package-lock.json"));
+  if (lockText != null && !("error" in pkg)) {
+    const unc = findUncoveredInstallScripts(pkgText, lockText);
+    if (unc.length) {
+      const scripts = (() => { try { return JSON.parse(pkgText).scripts ?? {}; } catch { return {}; } })() as Record<string, string>;
+      const prisma = unc.some((u) => ["@prisma/client", "prisma", "@prisma/engines"].includes(u.name));
+      const ownGenerate = Object.entries(scripts).some(([k, v]) => ["postinstall", "prepare", "build"].includes(k) && typeof v === "string" && /prisma\s+generate/.test(v));
+      const names = unc.map((u) => `${u.name}@${u.version}`);
+      const list = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+      findings.push({
+        severity: prisma && !ownGenerate ? "warn" : "info",
+        title: `Install scripts not covered by allowScripts: ${list}`,
+        detail: `npm 12 skips these dependency scripts on install and still exits 0. npm 11.16 and newer only warn, so they run today but not on a machine or CI image with npm 12, and whatever they set up (a native binary, a generated client) is missing there.${prisma ? (ownGenerate ? " Your own prisma generate script still creates the Prisma client, so this is a heads up." : " With Prisma and no prisma generate in your own scripts, the client is never generated and the first import fails with Cannot find module '.prisma/client/default' (checked with npm 12.2.3 and @prisma/client 6.19.3).") : ""}`,
+        fix: ["Review the list: npm install-scripts ls", "Approve only what you need, name only so upgrades stay covered: npm install-scripts approve --no-allow-scripts-pin <pkg> (or deny <pkg> for the rest)", "Commit the allowScripts field in package.json, then run npm rebuild", ...(prisma && !ownGenerate ? ["Prisma: also add \"postinstall\": \"prisma generate\" to your scripts"] : [])],
+        file: "package.json",
+        url: ref("/fix/nextjs/npm-install-scripts-blocked"),
+      });
+    }
   }
 
   // NEXT_PUBLIC_ destructured from process.env (undefined in the browser)
@@ -452,7 +512,7 @@ function projectMode(dir: string, json: boolean) {
   if (json) { console.log(JSON.stringify({ mode: "project", dir: abs, stack, findings: list }, null, 2)); return n("leak") ? 1 : 0; }
 
   say(`${bold("VibeBoot Doctor")} ${dim(VERSION)}  ${abs}`);
-  say(dim(`Stack: ${stack.join(", ") || "unknown"}. Checked package.json${envNames.length ? ", " + envNames.join(", ") : ""}${hasMw ? ", middleware" : ""}, source files. Nothing left this machine.`));
+  say(dim(`Stack: ${stack.join(", ") || "unknown"}. Checked package.json${lockText != null ? ", package-lock.json" : ""}${envNames.length ? ", " + envNames.join(", ") : ""}${hasMw ? ", middleware" : ""}, source files. Nothing left this machine.`));
   say();
   for (const f of list) {
     say(`${tag[f.severity]}  ${bold(f.title)}`);

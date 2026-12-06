@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 80 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 80 known fixes/);
+test("error mode knows all 81 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 81 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -574,4 +574,55 @@ test("next.config env set from a variable or spread keeps the check quiet instea
     const dir = nested({ "package.json": PKG, "next.config.mjs": cfg, "src/app/c.tsx": W + "const x = process.env.A;\n" });
     assert.deepEqual(envWarn(dir), [], cfg);
   }
+});
+
+// allowScripts (npm 12 skips dependency install scripts that package.json doesn't approve)
+const R = (n, v) => `https://registry.npmjs.org/${n}/-/${n.split("/").pop()}-${v}.tgz`;
+const LOCK = JSON.stringify({ name: "x", lockfileVersion: 3, packages: {
+  "": { name: "x" },
+  "node_modules/@prisma/client": { version: "6.19.3", resolved: R("@prisma/client", "6.19.3"), hasInstallScript: true },
+  "node_modules/@prisma/engines": { version: "6.19.3", resolved: R("@prisma/engines", "6.19.3"), hasInstallScript: true },
+  "node_modules/prisma": { version: "6.19.3", resolved: R("prisma", "6.19.3"), hasInstallScript: true },
+  "node_modules/unrs-resolver": { version: "1.12.2", resolved: R("unrs-resolver", "1.12.2"), hasInstallScript: true },
+  "node_modules/only-on-aix": { version: "1.0.0", resolved: R("only-on-aix", "1.0.0"), hasInstallScript: true, optional: true, os: ["aix"], cpu: ["ppc64"] },
+  "node_modules/next": { version: "16.4.5", resolved: R("next", "16.4.5") },
+  "node_modules/foo/node_modules/bundled": { version: "1.0.0", hasInstallScript: true, inBundle: true },
+} });
+const scriptsFinding = (pkg, lock = LOCK) => {
+  const dir = project({ "package.json": JSON.stringify(pkg), ...(lock ? { "package-lock.json": lock } : {}) });
+  const r = run([dir, "--json"]); assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout).findings.filter((f) => /allowScripts/.test(f.title));
+};
+const BASE = { dependencies: { next: "16.4.5", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" } };
+test("dependency install scripts not covered by allowScripts: a WARN when Prisma has no own prisma generate, a note when it does", () => {
+  const w = scriptsFinding(BASE);
+  assert.equal(w.length, 1);
+  assert.equal(w[0].severity, "warn");
+  assert.equal(w[0].title, "Install scripts not covered by allowScripts: @prisma/client@6.19.3, @prisma/engines@6.19.3, prisma@6.19.3, unrs-resolver@1.12.2");
+  assert.match(w[0].detail, /npm 12 skips/);
+  assert.match(w[0].detail, /Cannot find module '\.prisma\/client\/default'/);
+  assert.match(w[0].url, /\/fix\/nextjs\/npm-install-scripts-blocked\?ref=cli$/);
+  assert.ok(w[0].fix.some((f) => /postinstall/.test(f)));
+  const n = scriptsFinding({ ...BASE, scripts: { postinstall: "prisma generate" } });
+  assert.equal(n.length, 1);
+  assert.equal(n[0].severity, "info");
+  assert.match(n[0].detail, /Your own prisma generate script still creates the Prisma client/);
+  assert.ok(!n[0].fix.some((f) => /postinstall/.test(f)));
+});
+test("allowScripts coverage follows npm 12 rules: names, exact pins, || lists, denials; not ranges, tags, =pins or stale pins", () => {
+  const titles = (allowScripts) => scriptsFinding({ ...BASE, scripts: { postinstall: "prisma generate" }, allowScripts }).map((f) => f.title.split(": ")[1]);
+  // the VibeBoot starters' own list: nothing to report (packages for another os are skipped, bundled deps can't be approved)
+  assert.deepEqual(titles({ "@prisma/client": true, "@prisma/engines": true, prisma: true, "unrs-resolver": true }), []);
+  assert.deepEqual(titles({ "@prisma/client": true, "@prisma/engines": true, prisma: true, "unrs-resolver": false }), []);
+  // checked against npm 12.2.3 npm install-scripts ls on the same lockfile
+  assert.deepEqual(titles({ "prisma@6.19.2": true, "@prisma/client": true, "@prisma/engines": false }), ["prisma@6.19.3, unrs-resolver@1.12.2"]);
+  assert.deepEqual(titles({ "prisma@^6": true, "@prisma/client@6.19.3": true }), ["@prisma/engines@6.19.3, prisma@6.19.3, unrs-resolver@1.12.2"]);
+  assert.deepEqual(titles({ "prisma@6.19.2 || 6.19.3": true, "@prisma/client@*": true, "@prisma/engines@v6.19.3": true, "unrs-resolver@=1.12.2": true }), ["@prisma/engines@6.19.3, unrs-resolver@1.12.2"]);
+  assert.deepEqual(titles({ "prisma@6.19.3": false, "@prisma/client@6.19.3": true, "@prisma/engines@v6.19.2 || v6.19.3": true, "unrs-resolver": true }), []);
+  assert.deepEqual(titles({ "@prisma/client": true, "@prisma/engines": true, prisma: true, "unrs-resolver@latest": true }), ["unrs-resolver@1.12.2"]);
+});
+test("no allowScripts finding without a package-lock.json, with a broken lockfile, or when nothing has install scripts", () => {
+  assert.deepEqual(scriptsFinding(BASE, null), []);
+  assert.deepEqual(scriptsFinding(BASE, "{ not json"), []);
+  assert.deepEqual(scriptsFinding(BASE, JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/next": { version: "16.4.5" } } })), []);
 });

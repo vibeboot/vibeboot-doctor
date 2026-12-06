@@ -208,6 +208,19 @@ git clone . /tmp/check && cd /tmp/check && npm ci && npm run build` },
     prompt: `My Next.js app logs "Failed to find Server Action ... This request might be from an older or newer deployment" after deploys, and users who had the page open get a form that does nothing. Tell me where next build runs for this project (CI, Docker, the host) and add NEXT_SERVER_ACTIONS_ENCRYPTION_KEY there as a secret build time variable with one fixed base64 value of 32 bytes, the same for every build and every instance. Don't put it in a NEXT_PUBLIC_ variable or commit it. If we run more than one instance, make sure they all use one build output. Then, for client components that call Server Actions directly, wrap the call in try/catch and reload the page when unstable_isUnrecognizedActionError from next/navigation returns true. Don't rename or move any existing actions. List every file you changed.`
   },
   {
+    id: "npm-install-scripts-blocked",
+    quick: "run npm install-scripts ls, approve what you trust, then rebuild",
+    name: "npm warn install-scripts: not covered by allowScripts",
+    where: "build warning",
+    looksLike: "npm warn install-scripts 3 packages had install scripts blocked because they are not covered by allowScripts:\nnpm warn install-scripts   @prisma/client@6.19.3 (postinstall: node scripts/postinstall.js)\nnpm warn install-scripts   prisma@6.19.3 (preinstall: node scripts/preinstall-entry.js)\nnpm warn install-scripts   @prisma/engines@6.19.3 (postinstall: node scripts/postinstall.js)\nnpm warn install-scripts\nnpm warn install-scripts Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.",
+    match: ["install scripts blocked because they are not covered by allowscripts", "install scripts not yet covered by allowscripts", "not covered by allowscripts", "npm warn install-scripts", "npm install-scripts", "allowscripts", "install scripts blocked"],
+    means: `Some of your dependencies run a script while they install (Prisma generates its client, some packages download a native binary). npm 12 no longer runs those scripts unless your package.json lists the package under allowScripts. On npm 11.16 and newer the same list is only a warning and the scripts still run, so the warning today is a heads up for the day your CI or a teammate moves to npm 12. When the script is blocked the install still says "added N packages" and exits 0. The break shows up later. In our test of @prisma/client 6.19.3 with no own postinstall step, npm 11.21.1 ran the script and left a placeholder client, while npm 12.2.3 blocked it and the first import failed with Cannot find module '.prisma/client/default'.`,
+    causes: ["A fresh project or CI image with npm 12 (or a Node release that bundles it) installing Prisma, a native module or any package that needs a postinstall step", "Your package.json has no allowScripts field yet, so every dependency script counts as not reviewed", "You approved with the default command, which writes pinned entries like prisma@6.19.3, and a later upgrade moved to a version that is no longer covered", "A coding agent ran npm install with --ignore-scripts or approved everything with --all without looking at the list"],
+    fix: ["Read the list first: npm install-scripts ls. Each line is a package and the script it wants to run", "Approve only the ones you recognise and need, for example npm install-scripts approve prisma @prisma/client @prisma/engines. Skip packages you don't use or trust, and use npm install-scripts deny <pkg> for those so a later approve --all leaves them out", "Add --no-allow-scripts-pin if you want the entry to survive upgrades. The default pins the exact version you approved, so every bump needs a new review", "Commit the allowScripts field in package.json so CI and teammates get the same answer, then run npm rebuild so the scripts that were blocked actually run", 'Prisma only: running npx prisma generate also fixes the missing client, and adding "postinstall": "prisma generate" to your own scripts makes the client independent of the dependency scripts. The VibeBoot starters already keep prisma generate as their own postinstall step, so the client is created either way', "Don't paste approve --all into a project you haven't read. Blocking install scripts is the point: it stops a hijacked dependency from running code on your machine the moment you install"],
+    code: { file: "package.json", body: '{\n  "scripts": {\n    "postinstall": "prisma generate"\n  },\n  "allowScripts": {\n    "@prisma/client": true,\n    "@prisma/engines": true,\n    "prisma": true\n  }\n}' },
+    prompt: "npm warns that dependency install scripts are not covered by allowScripts (npm 12 blocks them). Run npm install-scripts ls and show me the list before changing anything. Then add an allowScripts field to package.json that sets true only for packages this project really needs to run scripts (Prisma and its engines, plus a native module we use, if any) and false for the rest, using name only entries. Keep the postinstall prisma generate script, run npm rebuild, then npm run build and the tests. Don't use approve --all and don't add --ignore-scripts. List every package you approved and why."
+  },
+  {
     id: "use-search-params-suspense",
     agent: true,
     quick: "wrap the component in <Suspense>",
@@ -1553,13 +1566,14 @@ var NOV20 = { on: "November 20, 2026", iso: "2026-11-20" };
 var NOV21 = { on: "November 21, 2026", iso: "2026-11-21" };
 var NOV23 = { on: "November 23, 2026", iso: "2026-11-23" };
 var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
+var DEC5 = { on: "December 5, 2026", iso: "2026-12-05" };
 var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30 }
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5 }
 };
 
 // src/lib/doctor.ts
@@ -1809,7 +1823,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.19";
+var VERSION = "0.1.20";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2120,6 +2134,44 @@ function findPrismaClients(text) {
   }
   return hits;
 }
+function findUncoveredInstallScripts(pkgText, lockText, platform = process.platform, arch = process.arch) {
+  let pkg, lock;
+  try {
+    pkg = JSON.parse(pkgText);
+    lock = JSON.parse(lockText);
+  } catch {
+    return [];
+  }
+  if (!lock || typeof lock.packages !== "object" || !lock.packages) return [];
+  const allow = pkg && typeof pkg.allowScripts === "object" && pkg.allowScripts && !Array.isArray(pkg.allowScripts) ? Object.keys(pkg.allowScripts) : [];
+  const fits = (list, v) => {
+    if (!Array.isArray(list) || !list.length) return true;
+    const neg = list.filter((x) => x.startsWith("!")).map((x) => x.slice(1)), pos = list.filter((x) => !x.startsWith("!"));
+    return !neg.includes(v) && (!pos.length || pos.includes(v));
+  };
+  const EXACT = /^v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
+  const covered = (name, version) => allow.some((k) => {
+    if (k === name) return true;
+    if (!k.startsWith(name + "@")) return false;
+    const spec = k.slice(name.length + 1).trim();
+    if (spec === "" || spec === "*") return true;
+    const alts = spec.split("||").map((x) => x.trim());
+    if (alts.length === 1) return spec === version;
+    return alts.every((x) => EXACT.test(x)) && alts.some((x) => x.replace(/^v/, "") === version);
+  });
+  const seen = /* @__PURE__ */ new Map();
+  for (const [key, e] of Object.entries(lock.packages)) {
+    if (!key || !e || !e.hasInstallScript || e.link || e.inBundle) continue;
+    const i = key.lastIndexOf("node_modules/");
+    if (i < 0) continue;
+    const reg = typeof e.resolved === "string" ? /^https?:\/\/[^/]+\/(.+)\/-\/[^/]+-(\d[^/]*)\.tgz(?:[?#].*)?$/.exec(e.resolved) : null;
+    const name = reg ? decodeURIComponent(reg[1]) : key.slice(i + "node_modules/".length);
+    const version = String(e.version ?? (reg ? reg[2] : ""));
+    if (!fits(e.os, platform) || !fits(e.cpu, arch)) continue;
+    if (!covered(name, version) && !seen.has(`${name}@${version}`)) seen.set(`${name}@${version}`, name);
+  }
+  return [...seen.entries()].map(([nv, name]) => ({ name, version: nv.slice(name.length + 1) })).sort((a, b) => a.name.localeCompare(b.name));
+}
 var isScriptFile = (rel) => /(?:^|\/)(?:prisma|scripts?)\/|(?:^|\/)seed\.[cm]?[jt]s$/.test(rel);
 var isTestFile = (rel) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 var isClientFile = (text) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
@@ -2181,6 +2233,31 @@ function projectMode(dir, json) {
   else if (personal.length) {
     const exposed = (inGitRepo(abs) ? gitNotIgnored(abs, personal) : null) ?? personal.filter((n2) => !gitignoreCovers(readIf(path.join(abs, ".gitignore")) ?? "", n2));
     if (exposed.length) findings.push({ severity: "warn", title: `.gitignore doesn't cover ${exposed.join(", ")}`, detail: `${exposed.length === 1 ? "This is a personal Claude Code file" : "These are personal Claude Code files"} (your own permissions, allowed commands or notes), so one git add . would commit ${exposed.length === 1 ? "it" : "them"} for everyone.`, fix: [`Add ${exposed.join(" and ")} to .gitignore`, `Check with: git check-ignore -v ${exposed[0]}`], file: ".gitignore" });
+  }
+  const lockText = readIf(path.join(abs, "package-lock.json"));
+  if (lockText != null && !("error" in pkg)) {
+    const unc = findUncoveredInstallScripts(pkgText, lockText);
+    if (unc.length) {
+      const scripts = (() => {
+        try {
+          return JSON.parse(pkgText).scripts ?? {};
+        } catch {
+          return {};
+        }
+      })();
+      const prisma = unc.some((u) => ["@prisma/client", "prisma", "@prisma/engines"].includes(u.name));
+      const ownGenerate = Object.entries(scripts).some(([k, v]) => ["postinstall", "prepare", "build"].includes(k) && typeof v === "string" && /prisma\s+generate/.test(v));
+      const names = unc.map((u) => `${u.name}@${u.version}`);
+      const list2 = names.slice(0, 5).join(", ") + (names.length > 5 ? ` and ${names.length - 5} more` : "");
+      findings.push({
+        severity: prisma && !ownGenerate ? "warn" : "info",
+        title: `Install scripts not covered by allowScripts: ${list2}`,
+        detail: `npm 12 skips these dependency scripts on install and still exits 0. npm 11.16 and newer only warn, so they run today but not on a machine or CI image with npm 12, and whatever they set up (a native binary, a generated client) is missing there.${prisma ? ownGenerate ? " Your own prisma generate script still creates the Prisma client, so this is a heads up." : " With Prisma and no prisma generate in your own scripts, the client is never generated and the first import fails with Cannot find module '.prisma/client/default' (checked with npm 12.2.3 and @prisma/client 6.19.3)." : ""}`,
+        fix: ["Review the list: npm install-scripts ls", "Approve only what you need, name only so upgrades stay covered: npm install-scripts approve --no-allow-scripts-pin <pkg> (or deny <pkg> for the rest)", "Commit the allowScripts field in package.json, then run npm rebuild", ...prisma && !ownGenerate ? ['Prisma: also add "postinstall": "prisma generate" to your scripts'] : []],
+        file: "package.json",
+        url: ref("/fix/nextjs/npm-install-scripts-blocked")
+      });
+    }
   }
   const client = [], server = [];
   const shortAi = [], edgeAi = [], textLoops = [];
@@ -2256,7 +2333,7 @@ function projectMode(dir, json) {
     return n("leak") ? 1 : 0;
   }
   say(`${bold("VibeBoot Doctor")} ${dim(VERSION)}  ${abs}`);
-  say(dim(`Stack: ${stack.join(", ") || "unknown"}. Checked package.json${envNames.length ? ", " + envNames.join(", ") : ""}${hasMw ? ", middleware" : ""}, source files. Nothing left this machine.`));
+  say(dim(`Stack: ${stack.join(", ") || "unknown"}. Checked package.json${lockText != null ? ", package-lock.json" : ""}${envNames.length ? ", " + envNames.join(", ") : ""}${hasMw ? ", middleware" : ""}, source files. Nothing left this machine.`));
   say();
   for (const f of list) {
     say(`${tag[f.severity]}  ${bold(f.title)}`);
@@ -2315,6 +2392,7 @@ export {
   findServerEnvReads,
   findStripePriceIds,
   findTextStreamLoops,
+  findUncoveredInstallScripts,
   isClientFile,
   isScriptFile,
   isSegmentFile,
