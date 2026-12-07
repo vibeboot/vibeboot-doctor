@@ -313,6 +313,20 @@ git clone . /tmp/check && cd /tmp/check && npm ci && npm run build` },
     prompt: "React reports a hydration mismatch. Find what renders differently on the server and in the browser (dates, random values, window/localStorage checks, locale formatting, invalid HTML nesting) and fix the cause. Don't add suppressHydrationWarning except for extension attributes on <html> or <body>."
   },
   {
+    id: "window-not-defined",
+    agent: true,
+    quick: "read window, document or localStorage in useEffect, not during render",
+    name: "ReferenceError: window is not defined",
+    where: "next build (prerender)",
+    looksLike: 'Error occurred prerendering page "/dashboard". Read more: https://nextjs.org/docs/messages/prerender-error\nReferenceError: window is not defined\n    at <unknown> (src/components/width.tsx:2:37)\n> 2 | export function Width() { const w = window.innerWidth; return <p>{w}</p>; }\nExport encountered an error on /dashboard/page: /dashboard, exiting the build.',
+    match: ["window is not defined", "document is not defined", "localstorage is not defined", "sessionstorage is not defined", "navigator is not defined", "self is not defined", "`ssr: false` is not allowed with `next/dynamic` in server components", "ssr: false"],
+    means: `"use client" doesn't mean the code only runs in the browser. Next.js still renders Client Components on the server first, to send real HTML, and the server has no window, document, localStorage or navigator. So any line that touches them while the component renders, or while a file is imported, throws a ReferenceError there. On a static page that fails next build at the prerender step (in our test the build stopped at the first page that did it). On a dynamic page the build passes and the page returns a 500, with the error only in the server log. In next dev you only see it once you open that page, so it often shows up first in CI or on deploy.`,
+    causes: ['Reading window.innerWidth, document.title or navigator in the body of a component, even one marked "use client"', 'useState(localStorage.getItem("theme")): the initial value is computed on the server too', "A browser only package (charts, maps, editors, analytics snippets) that touches window the moment it is imported", "Your own helper file with window or document at the top level, imported by a Client Component", 'next/dynamic with ssr: false placed in a page.tsx or layout.tsx. That fails the build with "`ssr: false` is not allowed with `next/dynamic` in Server Components"'],
+    fix: ['Move the read into useEffect and keep a safe default in state (null or "dark"). useEffect never runs on the server, so the first HTML uses the default and the browser fills in the real value right after', "For values used in event handlers, read window inside the handler. It only runs in the browser", 'For a package that needs window at import time, load it with next/dynamic and ssr: false from a small "use client" wrapper file, then render that wrapper from your page. Or import it inside the effect or handler with await import("the-package")', `Don't fix it with if (typeof window !== "undefined") in render. The build passes, but the server and the browser render different output, which is a hydration mismatch`, "Run next build locally before you push. That's where static pages show this error, with the file and line"],
+    code: { file: "src/components/theme.tsx", body: '"use client";\nimport { useEffect, useState } from "react";\n\nexport function Theme() {\n  // A safe default for the server render.\n  const [theme, setTheme] = useState("dark");\n\n  // Runs only in the browser, after the first paint.\n  useEffect(() => {\n    setTheme(localStorage.getItem("theme") ?? "dark");\n  }, []);\n\n  return <p>Theme: {theme}</p>;\n}\n\n// A package that needs window when imported: wrap it in a client file.\n// src/components/chart-client.tsx\n// "use client";\n// import dynamic from "next/dynamic";\n// export const Chart = dynamic(() => import("./chart"), { ssr: false });' },
+    prompt: `next build fails with "ReferenceError: window is not defined" (or document, localStorage, navigator) while prerendering a page. Use the file and line from the error. If window, document, localStorage or navigator is read during render or in useState's initial value, move that read into a useEffect and keep a safe default in state. If it's read in an event handler, leave it there. If a package touches window when it's imported, load it with next/dynamic and ssr: false from a small "use client" wrapper file (not from page.tsx or layout.tsx), or import it inside the effect. Don't add typeof window checks in render and don't mark the page force-dynamic to hide it. Run next build again and list every file you changed.`
+  },
+  {
     id: "middleware-to-proxy",
     agent: true,
     quick: "rename middleware.ts to proxy.ts",
@@ -1568,12 +1582,13 @@ var NOV23 = { on: "November 23, 2026", iso: "2026-11-23" };
 var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
 var DEC5 = { on: "December 5, 2026", iso: "2026-12-05" };
 var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
+var DEC7 = { on: "December 7, 2026", iso: "2026-12-07" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5 }
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7 }
 };
 
 // ../vibeboot-site/src/lib/doctor.ts
@@ -1838,7 +1853,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.21";
+var VERSION = "0.1.22";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);

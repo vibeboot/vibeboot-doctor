@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 81 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 81 known fixes/);
+test("error mode knows all 82 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 82 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -646,4 +646,17 @@ test("next 16.4.5 finding no longer tells people to install 16.4.5 and 16.x rang
   assert.match(nextWarn("16.3.0"), /16\.5\.0 upgrade[^"]*covers these|one upgrade covers both/);
   assert.match(nextWarn("^16.4.0"), /npm ls next/);
   assert.match(nextWarn("^16.4.0"), /may already install a newer 16\.x/);
+});
+
+test("window is not defined routes to the SSR fix, incl. localStorage and the ssr: false build error", () => {
+  for (const t of [
+    'Error occurred prerendering page "/dashboard".\nReferenceError: window is not defined',
+    "ReferenceError: localStorage is not defined",
+    "⨯ ReferenceError: document is not defined",
+    "Error: `ssr: false` is not allowed with `next/dynamic` in Server Components. Please move it into a Client Component.",
+  ]) {
+    const r = run([t]);
+    assert.equal(r.status, 0, r.stdout);
+    assert.match(r.stdout, /fix\/nextjs\/window-not-defined/, t);
+  }
 });
