@@ -29,6 +29,7 @@ Node 18 or newer. No dependencies. It runs offline, uploads nothing, and never p
 | Personal Claude Code files (`.claude/settings.local.json`, `CLAUDE.local.md`) committed or not in `.gitignore` | They hold your own allowed commands and notes, not team rules |
 | `middleware.ts` on Next.js 16 | Renamed to `proxy.ts`; agents keep writing the old file |
 | `next` as a range or `latest`, and `next` / `eslint-config-next` drift | Each install can build against a different Next.js |
+| `next` below 16.5.0 | The Next.js security release announced for December 15, 2026 ships on the 16.5.x line only, so the Doctor gives the exact 16.5.0 upgrade steps now |
 | NextAuth v4 vs Auth.js v5 (and the v4 Prisma adapter) | Agents mix the two APIs |
 | `prisma generate` missing from build/postinstall, CLI and client version drift | The classic Vercel "outdated Prisma Client" error |
 | Stripe webhooks that pass a parsed body to `constructEvent` (`JSON.stringify(await req.json())`, a `.json()` result, `req.body`, or `req.json()` read before `req.text()`) | Stripe signs the exact bytes it sent, so every event fails with `No signatures found matching the expected signature` and no subscription is saved |
@@ -57,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@71f0bec0dd84f5c2e36dbc5795b63bf98fe4ad81 # v0.1.20
+      - uses: vibeboot/vibeboot-doctor@8d761a31ac726e5d99ebb428abf3ee2737d64135 # v0.1.21
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
