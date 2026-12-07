@@ -22,7 +22,7 @@ function project(files, { git = false } = {}) {
   }
   return dir;
 }
-const PKG = JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0" } });
+const PKG = JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0" } });
 
 test("--version matches package.json", () => {
   const r = run(["--version"]);
@@ -439,7 +439,7 @@ test("Stripe webhook verified against a parsed body is a warning with file:line 
     "src/app/api/c/route.ts": WH_HEAD + "  console.log(await req.json());\n  const event = stripe.webhooks.constructEvent(await req.text(), sig, process.env.STRIPE_WEBHOOK_SECRET!);\n  return Response.json({ ok: event.id });\n}\n",
     "pages/api/webhook.ts": "import Stripe from \"stripe\";\nconst stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);\nexport default function handler(req: any, res: any) {\n  const event = stripe.webhooks.constructEvent(req.body, req.headers[\"stripe-signature\"], process.env.STRIPE_WEBHOOK_SECRET!);\n  res.json({ ok: event.id });\n}\n",
   };
-  const dir = nested({ "package.json": JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0", stripe: "23.0.0" } }), ...cases });
+  const dir = nested({ "package.json": JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0", stripe: "23.0.0" } }), ...cases });
   const r = run([dir, "--json"]);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const f = JSON.parse(r.stdout).findings.filter((x) => /parsed body/.test(x.title));
@@ -469,7 +469,7 @@ test("no parsed body warning for raw text or Buffer bodies, comments, strings, t
   assert.deepEqual(JSON.parse(r.stdout).findings.filter((x) => /parsed body/.test(x.title)), []);
 });
 
-const PRISMA_PKG = JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" }, scripts: { build: "prisma generate && next build" } });
+const PRISMA_PKG = JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" }, scripts: { build: "prisma generate && next build" } });
 const SINGLETON = "import { PrismaClient } from \"@prisma/client\";\nconst g = globalThis as unknown as { prisma?: PrismaClient };\nexport const db = g.prisma ?? new PrismaClient();\nif (process.env.NODE_ENV !== \"production\") g.prisma = db;\n";
 test("PrismaClient per request is a warning; several files and no globalThis cache are notes (P2024 too many connections)", () => {
   const dir = nested({
@@ -593,7 +593,7 @@ const scriptsFinding = (pkg, lock = LOCK) => {
   const r = run([dir, "--json"]); assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout).findings.filter((f) => /allowScripts/.test(f.title));
 };
-const BASE = { dependencies: { next: "16.4.5", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" } };
+const BASE = { dependencies: { next: "16.5.0", "@prisma/client": "6.19.3" }, devDependencies: { prisma: "6.19.3" } };
 test("dependency install scripts not covered by allowScripts: a WARN when Prisma has no own prisma generate, a note when it does", () => {
   const w = scriptsFinding(BASE);
   assert.equal(w.length, 1);
@@ -625,4 +625,25 @@ test("no allowScripts finding without a package-lock.json, with a broken lockfil
   assert.deepEqual(scriptsFinding(BASE, null), []);
   assert.deepEqual(scriptsFinding(BASE, "{ not json"), []);
   assert.deepEqual(scriptsFinding(BASE, JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/next": { version: "16.4.5" } } })), []);
+});
+
+// Dec 15, 2026 Next.js security release ships on the 16.5.x line only (announced Dec 1)
+const nextWarn = (spec) => {
+  const r = run(["--json", project({ "package.json": JSON.stringify({ dependencies: { next: spec, react: "19.3.0", "react-dom": "19.3.0" } }) })]);
+  return r.stdout;
+};
+test("next below 16.5.0 gets a WARN with the exact 16.5.0 upgrade steps; 16.5.0 and newer do not", () => {
+  const r = run([project({ "package.json": JSON.stringify({ dependencies: { next: "16.4.5", react: "19.3.0", "react-dom": "19.3.0" } }) })]);
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /WARN\s+next 16\.4\.5 is not on 16\.5 yet, and the Dec 15 security release only ships on 16\.5\.x/);
+  assert.match(r.stdout, /npm install --save-exact next@16\.5\.0 eslint-config-next@16\.5\.0/);
+  assert.match(r.stdout, /blog\/nextjs-16-5-upgrade-security-release\?ref=cli/);
+  assert.match(r.stdout, /1 warning/);
+  for (const ok of ["16.5.0", "16.5.1", "16.6.0"]) assert.doesNotMatch(nextWarn(ok), /not on 16\.5 yet/, ok);
+});
+test("next 16.4.5 finding no longer tells people to install 16.4.5 and 16.x ranges get the drift note", () => {
+  assert.doesNotMatch(nextWarn("16.3.0"), /npm install next@16\.4\.5/);
+  assert.match(nextWarn("16.3.0"), /16\.5\.0 upgrade[^"]*covers these|one upgrade covers both/);
+  assert.match(nextWarn("^16.4.0"), /npm ls next/);
+  assert.match(nextWarn("^16.4.0"), /may already install a newer 16\.x/);
 });

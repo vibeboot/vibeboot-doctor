@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
-// ../vibeboot-doctor/src/cli.ts
+// src/cli.ts
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 
-// src/lib/nextjs-errors.ts
+// ../vibeboot-site/src/lib/nextjs-errors.ts
 var CHECKED_ON = "November 9, 2026";
 var CHECKED_ISO = "2026-11-09";
 var VERSIONS = "Next.js 16.4.5 \xB7 React 19.3";
@@ -414,7 +414,7 @@ function scoreError(e, raw) {
   return s;
 }
 
-// src/lib/authjs-errors.ts
+// ../vibeboot-site/src/lib/authjs-errors.ts
 var CHECKED_ON2 = "October 27, 2026";
 var CHECKED_ISO2 = "2026-10-27";
 var VERSIONS2 = "next-auth 5.0.0-beta.32 \xB7 @auth/core 0.41.3 \xB7 Next.js 16.4.5";
@@ -628,7 +628,7 @@ function scoreError2(e, raw) {
   return s;
 }
 
-// src/lib/prisma-errors.ts
+// ../vibeboot-site/src/lib/prisma-errors.ts
 var CHECKED_ON3 = "October 25, 2026";
 var CHECKED_ISO3 = "2026-10-25";
 var VERSIONS3 = "Prisma ORM 6.19 \xB7 Next.js 16";
@@ -900,7 +900,7 @@ function scoreError3(e, raw) {
   return s;
 }
 
-// src/lib/stripe-webhook-errors.ts
+// ../vibeboot-site/src/lib/stripe-webhook-errors.ts
 var CHECKED_ON4 = "October 26, 2026";
 var CHECKED_ISO4 = "2026-10-26";
 var VERSIONS4 = "stripe-node 23.0.0 \xB7 Next.js 16.4.5 App Router";
@@ -1229,7 +1229,7 @@ function scoreError4(e, raw) {
   return s;
 }
 
-// src/lib/env-leaks.ts
+// ../vibeboot-site/src/lib/env-leaks.ts
 var PUBLIC_PREFIXES = [
   { prefix: "NEXT_PUBLIC_", fw: "Next.js" },
   { prefix: "VITE_", fw: "Vite" },
@@ -1399,7 +1399,7 @@ function analyze(text) {
   };
 }
 
-// src/lib/middleware-to-proxy.ts
+// ../vibeboot-site/src/lib/middleware-to-proxy.ts
 function convert(src) {
   const changes = [];
   let out2 = src.replace(/\r\n/g, "\n");
@@ -1481,7 +1481,7 @@ function convert(src) {
   return { output: out2, changes };
 }
 
-// src/lib/fixer-meta.ts
+// ../vibeboot-site/src/lib/fixer-meta.ts
 var ruleHref = (file) => `/tools/cursor-rules-pack#rule-${file.replace(/\.(mdc|md)$/, "")}`;
 var APP = "nextjs-app-router.mdc";
 var WF = "00-workflow.mdc";
@@ -1576,7 +1576,7 @@ var VERIFIED_ON = {
   nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5 }
 };
 
-// src/lib/doctor.ts
+// ../vibeboot-site/src/lib/doctor.ts
 var FIXER = {
   nextjs: { href: "/tools/nextjs-error-fixer", label: "Next.js error fixer", cta: "nextjs-error-fixer", versions: VERSIONS, on: CHECKED_ON, iso: CHECKED_ISO },
   authjs: { href: "/tools/authjs-error-fixer", label: "Auth.js error fixer", cta: "authjs-error-fixer", versions: VERSIONS2, on: CHECKED_ON2, iso: CHECKED_ISO2 },
@@ -1679,17 +1679,32 @@ function checkPackageJson(text) {
         out2.push({
           severity: "info",
           title: `${show("next", spec)} is older than Next.js 16`,
-          detail: `The Next.js fixes here are verified on ${VERSIONS}. Some only apply after upgrading (proxy.ts instead of middleware.ts, params as a Promise), so tell your agent which version you're on before it writes code from newer examples.`,
+          detail: `The Next.js fixes here are verified on ${VERSIONS}. Some only apply after upgrading (proxy.ts instead of middleware.ts, params as a Promise), so tell your agent which version you're on before it writes code from newer examples. Also note: the security release Vercel announced for December 15, 2026 names only the 16.5.x line, so check the advisories that day for whether ${v.major}.x gets fixes at all.`,
           rule: rule("nextjs", "version-pinning"),
           link: { href: FIXER.nextjs.href, label: "Next.js error fixer" },
           cta: FIXER.nextjs.cta
         });
       } else {
+        if (cmp(v, [16, 5, 0]) < 0)
+          out2.push({
+            severity: "warn",
+            title: `${show("next", spec)} is not on 16.5 yet, and the Dec 15 security release only ships on 16.5.x`,
+            detail: `Vercel announced a Next.js security release for Tuesday, December 15, 2026 (8 high, 1 medium and 1 low severity) on the 16.5.x line, with no 16.4 backport mentioned. Get onto 16.5.0 this week so December 15 is a one line patch bump, not a minor upgrade under pressure.${v.exact ? "" : " Your range may already install a newer 16.x, so check what you actually run with npm ls next."}`,
+            fix: ["npm ls next", "npm install --save-exact next@16.5.0 eslint-config-next@16.5.0", "npx tsc --noEmit && npm test && rm -rf .next && npm run build", "Commit package.json and package-lock.json together"],
+            link: { href: "/blog/nextjs-16-5-upgrade-security-release", label: "What the 16.5 upgrade changed on two real apps" }
+          });
+        else
+          out2.push({
+            severity: "ok",
+            title: `${show("next", spec)} is on the 16.5 line`,
+            detail: `The security release Vercel announced for December 15, 2026 ships on 16.5.x, so for you it's a patch bump. Pin it exactly when it lands (npm install --save-exact) and commit the lockfile.`,
+            link: { href: "/blog/nextjs-16-5-upgrade-security-release", label: "Dec 15 patch plan" }
+          });
         if (cmp(v, [16, 4, 5]) < 0)
           out2.push({
             severity: "warn",
             title: `${show("next", spec)} is older than 16.4.5, the Nov 3, 2026 security release`,
-            detail: `Next.js 16.4.5 fixes 7 moderate advisories, including cross-user disclosure and cache poisoning in 'use cache', an SVG bypass in image optimization and an HttpOnly cookie exposure on Edge runtime routes. Check what's installed with npm ls next, then upgrade: npm install next@16.4.5 eslint-config-next@16.4.5, build, run your tests and commit package-lock.json. (The fixes here are verified on ${VERSIONS}.)`,
+            detail: `Next.js 16.4.5 fixes 7 moderate advisories, including cross-user disclosure and cache poisoning in 'use cache', an SVG bypass in image optimization and an HttpOnly cookie exposure on Edge runtime routes. The 16.5.0 upgrade above includes these fixes too, so one upgrade covers both. (The fixes here are verified on ${VERSIONS}.)`,
             link: { href: "https://github.com/vercel/next.js/releases/tag/v16.4.5", label: "Next.js v16.4.5 release notes" }
           });
         const mw = entryById("nextjs", "middleware-to-proxy");
@@ -1822,8 +1837,8 @@ function checkMiddleware(text) {
   return convert(text);
 }
 
-// ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.20";
+// src/cli.ts
+var VERSION = "0.1.21";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
