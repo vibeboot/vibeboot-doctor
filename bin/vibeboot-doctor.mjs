@@ -1853,7 +1853,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.22";
+var VERSION = "0.1.23";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2164,6 +2164,43 @@ function findPrismaClients(text) {
   }
   return hits;
 }
+var BROWSER_GLOBAL = /(?<![\w$.])(window|document|localStorage|sessionStorage|navigator)\s*(?:\?\.|\.|\[)/g;
+function findBrowserGlobals(text) {
+  const code = blankNonCode(text);
+  const hits = [];
+  const lineAt = (i) => code.slice(0, i).split("\n").length;
+  const inState = [];
+  const st = /\buseState\b\s*(?:<[^()]*?>)?\s*\(/g;
+  for (let m; m = st.exec(code); ) {
+    const start = m.index + m[0].length;
+    let depth = 1, j = start;
+    for (; j < code.length && depth > 0; j++) {
+      if (code[j] === "(") depth++;
+      else if (code[j] === ")") depth--;
+    }
+    const arg = code.slice(start, j - 1);
+    inState.push([start, j]);
+    if (/\btypeof\b/.test(arg)) continue;
+    const g2 = new RegExp(BROWSER_GLOBAL.source, "g");
+    const b = g2.exec(arg);
+    if (b) hits.push({ line: lineAt(start + b.index), name: b[1], kind: "state" });
+  }
+  const g = new RegExp(BROWSER_GLOBAL.source, "g");
+  for (let m; m = g.exec(code); ) {
+    if (inState.some(([a, b]) => m.index >= a && m.index < b)) continue;
+    const before = code.slice(0, m.index);
+    let depth = 0;
+    for (const ch of before) {
+      if (ch === "{") depth++;
+      else if (ch === "}") depth = Math.max(0, depth - 1);
+    }
+    if (depth > 0) continue;
+    const stmt = before.slice(Math.max(before.lastIndexOf(";"), before.lastIndexOf("}")) + 1);
+    if (/=>|\bfunction\b|\btypeof\b|\bclass\b/.test(stmt)) continue;
+    hits.push({ line: lineAt(m.index), name: m[1], kind: "top" });
+  }
+  return hits;
+}
 function findUncoveredInstallScripts(pkgText, lockText, platform = process.platform, arch = process.arch) {
   let pkg, lock;
   try {
@@ -2295,6 +2332,7 @@ function projectMode(dir, json) {
   const rawBody = [];
   const prismaLocal = [], prismaFiles = [];
   const serverEnvInClient = [];
+  const browserState = [], browserTopClient = [], browserTopOther = [];
   const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n2) => fs.existsSync(path.join(abs, n2)));
   const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
   const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
@@ -2308,6 +2346,14 @@ function projectMode(dir, json) {
     if (t.includes("NEXT_PUBLIC_")) for (const h of findEnvDestructures(t)) (isClientFile(t) ? client : server).push(`${f}:${h.line} (${h.names.join(", ")})`);
     if (cfgEnv && !cfgEnv.unknown && t.includes("process") && !isTestFile(f) && isClientFile(t)) for (const h of findServerEnvReads(t, cfgEnv.keys)) serverEnvInClient.push({ at: `${f}:${h.line} (${h.names.join(", ")})`, names: h.names });
     if (t.includes("textStream")) for (const line of findTextStreamLoops(t)) textLoops.push(`${f}:${line}`);
+    if (!isTestFile(f) && !isScriptFile(f) && !/(?:^|\/)(?:sw|service-worker|[\w.-]*\.worker)\.[cm]?[jt]sx?$/.test(f) && /\b(?:window|document|localStorage|sessionStorage|navigator)\b/.test(t)) {
+      const isClient = isClientFile(t);
+      for (const h of findBrowserGlobals(t)) {
+        if (h.kind === "state") {
+          if (isClient) browserState.push(`${f}:${h.line} (${h.name})`);
+        } else (isClient ? browserTopClient : browserTopOther).push(`${f}:${h.line} (${h.name})`);
+      }
+    }
     if (t.includes("constructEvent") && !isTestFile(f)) for (const h of findParsedWebhookBodies(t, f)) rawBody.push({ at: `${f}:${h.line}`, why: h.why });
     if (t.includes("PrismaClient") && !isTestFile(f) && !isScriptFile(f)) for (const h of findPrismaClients(t)) {
       if (h.local) prismaLocal.push(`${f}:${h.line}`);
@@ -2331,6 +2377,13 @@ function projectMode(dir, json) {
     const pub = "If it's safe to show anyone (a site URL, a Stripe publishable key), rename it to NEXT_PUBLIC_ in .env and on your host, write it out as process.env.NEXT_PUBLIC_NAME, then rebuild";
     findings.push({ severity: "warn", title: `Server only env var read in a client file: ${where(serverEnvInClient.map((h) => h.at))}`, detail: 'Next.js only copies NEXT_PUBLIC_ variables, NODE_ENV and keys from the env option in next.config into the browser bundle. Anything else read in a "use client" file is undefined in the browser, so the code silently falls back or breaks (checked on Next.js 16.4.5).', fix: secret ? [keep, pub] : [pub, keep], file: serverEnvInClient[0].at.split(":")[0], url: ref("/fix/nextjs/next-public-env-undefined") });
   }
+  const winUrl = ref("/fix/nextjs/window-not-defined");
+  const ssrWhy = 'Next.js renders "use client" components on the server first, and the server has no window, document, localStorage or navigator.';
+  if (browserState.length) findings.push({ severity: "warn", title: `window, document or localStorage read in useState's initial value: ${where(browserState)}`, detail: `${ssrWhy} The initial value of useState (the lazy () => form too) is computed there, so a static page fails next build at the prerender step with ReferenceError: localStorage is not defined, and a dynamic page throws it on the server instead (checked on Next.js 16.4.5 with React 19.3).`, fix: ['Start useState with a safe default (null or "dark") and read the real value in a useEffect, which only runs in the browser', "Don't wrap it in typeof window checks: the server and the browser then render different HTML and React reports a hydration mismatch"], file: browserState[0].split(":")[0], url: winUrl });
+  const topFix = ["Move the read inside the function that needs it, and call that function from a useEffect or an event handler", `If a package or file needs window when it's imported, load it with next/dynamic and ssr: false from a small "use client" wrapper, or with await import() inside the effect`];
+  const topWhy = "This line runs the moment the file is imported, and Next.js imports Client Components and the files they use on the server too, so a static page fails next build at the prerender step with ReferenceError: window is not defined (checked on Next.js 16.4.5).";
+  if (browserTopClient.length) findings.push({ severity: "warn", title: `window, document or localStorage read at the top level of a client file: ${where(browserTopClient)}`, detail: `${ssrWhy} ${topWhy}`, fix: topFix, file: browserTopClient[0].split(":")[0], url: winUrl });
+  if (browserTopOther.length) findings.push({ severity: "info", title: `window, document or localStorage read at the top level of a file: ${where(browserTopOther)}`, detail: `${topWhy} Fine if this file is only ever loaded in the browser (through next/dynamic with ssr: false, or await import() inside an effect).`, fix: topFix, file: browserTopOther[0].split(":")[0], url: winUrl });
   const aiUrl = ref("/fix/nextjs/ai-sdk-stream-timeout");
   if (shortAi.length) findings.push({ severity: "info", title: `Short maxDuration on an AI streaming route: ${where(shortAi)}`, detail: "On Vercel the time limit includes every second spent streaming the answer, so a long reply from a reasoning model or a tool calling loop stops halfway once this many seconds pass, and useChat can throw Connection closed. With Fluid compute the default is already 300 seconds on every plan, so this line lowers it.", fix: ["Raise it, e.g. export const maxDuration = 300 (the most Hobby allows; Pro and Enterprise go up to 800, or 1800 in beta)", "Or delete the line to get your project's default", 'Redeploy, then check the seconds in any "Task timed out after N seconds" log line'], file: shortAi[0].split(":")[0], url: aiUrl });
   if (edgeAi.length) findings.push({ severity: "info", title: `Edge runtime on an AI streaming route: ${where(edgeAi)}`, detail: "On Vercel an Edge function has to start its response within 25 seconds, so a slow first token from the model fails before anything streams. Node.js functions get the full duration.", fix: ['Remove export const runtime = "edge" unless something in this route needs Edge', "Then set export const maxDuration if you need more than your project's default"], file: edgeAi[0].split(":")[0], url: aiUrl });
@@ -2416,6 +2469,7 @@ export {
   CLIENT_ENV_OK,
   blankNonCode,
   findAiRouteLimits,
+  findBrowserGlobals,
   findEnvDestructures,
   findParsedWebhookBodies,
   findPrismaClients,

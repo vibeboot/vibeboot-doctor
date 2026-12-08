@@ -660,3 +660,44 @@ test("window is not defined routes to the SSR fix, incl. localStorage and the ss
     assert.match(r.stdout, /fix\/nextjs\/window-not-defined/, t);
   }
 });
+
+// window / document / localStorage read while the server renders (reproduced Dec 7 and Dec 8, 2026 on next 16.4.5 + react 19.3.0:
+// useState(localStorage.getItem()), the lazy useState(() => ...) and a top level window helper imported by a client file fail next build)
+const winFindings = (dir) => JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /window, document or localStorage/.test(x.title));
+test("browser globals in useState's initial value or at a file's top level are found with file:line", () => {
+  const dir = nested({
+    "package.json": PKG,
+    "src/components/theme.tsx": "\"use client\";\nimport { useState } from \"react\";\nexport function Theme() {\n  const [t] = useState(localStorage.getItem(\"theme\") ?? \"dark\");\n  return <p>{t}</p>;\n}\n",
+    "src/components/lazy.tsx": "'use client'\nimport { useState } from 'react'\nexport function Lazy() {\n  const [w] = useState<number>(\n    () => window.innerWidth\n  )\n  return <p>{w}</p>\n}\n",
+    "src/components/ua.tsx": "\"use client\";\nconst ua = navigator.userAgent;\nexport function Ua() { return <p>{ua}</p>; }\n",
+    "src/lib/browser.ts": "export const host = window.location.host;\nexport function h() { return host; }\n",
+  });
+  const all = winFindings(dir);
+  const state = all.find((x) => /useState's initial value/.test(x.title));
+  assert.equal(state?.severity, "warn", JSON.stringify(all));
+  assert.match(state.title, /src\/components\/lazy\.tsx:5 \(window\)/);
+  assert.match(state.title, /src\/components\/theme\.tsx:4 \(localStorage\)/);
+  assert.match(state.url, /fix\/nextjs\/window-not-defined/);
+  const topClient = all.find((x) => /top level of a client file/.test(x.title));
+  assert.equal(topClient?.severity, "warn");
+  assert.match(topClient.title, /src\/components\/ua\.tsx:2 \(navigator\)/);
+  const topOther = all.find((x) => /top level of a file/.test(x.title));
+  assert.equal(topOther?.severity, "info");
+  assert.match(topOther.title, /src\/lib\/browser\.ts:1 \(window\)/);
+  assert.doesNotMatch(topOther.title, /ua\.tsx/);
+  assert.match(run([dir]).stdout, /WARN\s+window, document or localStorage read in useState's initial value/);
+});
+
+test("no browser global finding for useEffect, handlers, functions, typeof guards, comments, strings, tests, scripts or workers", () => {
+  const dir = nested({
+    "package.json": PKG,
+    "src/components/ok.tsx": "\"use client\";\nimport { useEffect, useState } from \"react\";\n// never: useState(localStorage.getItem(\"x\"))\nconst doc = \"const w = window.innerWidth\";\nexport const width = () => window.innerWidth;\nfunction read() { return localStorage.getItem(\"t\"); }\nconst isBrowser = typeof window !== \"undefined\";\nconst w0 = typeof window === \"undefined\" ? 0 : window.innerWidth;\nexport function Ok() {\n  const [t, setT] = useState(\"dark\");\n  const [n] = useState(() => (typeof window === \"undefined\" ? 0 : window.innerWidth));\n  useEffect(() => { setT(localStorage.getItem(\"t\") ?? \"dark\"); document.title = t; }, [t]);\n  return <button onClick={() => navigator.clipboard.writeText(t)}>{doc}{n}{w0}{String(isBrowser)}{read()}</button>;\n}\n",
+    "src/lib/guarded.ts": "if (typeof window !== \"undefined\") {\n  window.addEventListener(\"load\", () => {});\n}\nexport const store = { get: () => localStorage.getItem(\"k\") };\nexport class Box { w = 0; size() { return window.innerWidth; } }\n",
+    "src/lib/my.window.ts": "export const myWindow = { location: 1 };\nexport const x = myWindow.location;\nconst obj = { document: 1 };\nexport const y = obj.document;\n",
+    "tests/dom.test.ts": "const w = window.innerWidth;\n",
+    "scripts/check.ts": "const d = document.title;\n",
+    "src/sw.ts": "self.addEventListener(\"fetch\", () => {});\nconst n = navigator.onLine;\n",
+    "src/app/page.tsx": "export default function Page() { return <p>hi</p>; }\n",
+  });
+  assert.deepEqual(winFindings(dir), []);
+});
