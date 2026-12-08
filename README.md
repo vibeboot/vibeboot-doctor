@@ -35,6 +35,7 @@ Node 18 or newer. No dependencies. It runs offline, uploads nothing, and never p
 | Stripe webhooks that pass a parsed body to `constructEvent` (`JSON.stringify(await req.json())`, a `.json()` result, `req.body`, or `req.json()` read before `req.text()`) | Stripe signs the exact bytes it sent, so every event fails with `No signatures found matching the expected signature` and no subscription is saved |
 | `new PrismaClient()` inside a function (route handler, server action), in more than one file, or without the `globalThis` cache in a Next.js app (tests, seeds and scripts skipped) | Each client has its own connection pool, so you hit `P2024 Timed out fetching a new connection from the connection pool` or `too many clients already`; in `next dev` every save of the file makes another client |
 | Dependency install scripts in `package-lock.json` that `allowScripts` in `package.json` doesn't cover (same matching as npm 12.2.3: name only, exact pins and `||` lists count, ranges and tags don't) | npm 12 skips them and still exits 0, so a native binary or the Prisma client is missing on the next machine or CI image (npm 11.16 and newer only warn). A warning when Prisma is uncovered and you have no own `prisma generate` script |
+| `window`, `document`, `localStorage`, `sessionStorage` or `navigator` read in the initial value of `useState` (also the lazy `() =>` form) in a `"use client"` file, or at the top level of a file (useEffect, event handlers, functions and `typeof` checks skipped) | Next.js renders Client Components on the server too, so a static page fails `next build` with `ReferenceError: window is not defined` (checked on Next.js 16.4.5 with React 19.3). Top level reads outside `"use client"` files are a note, since a file only loaded through `next/dynamic` with `ssr: false` is fine |
 | Stripe installed | Points you at the raw-body check for webhook signatures |
 
 Each finding links to the full write-up at [vibeboot.dev/fix](https://vibeboot.dev/fix?ref=github), with a copy-paste prompt for your agent.
@@ -58,7 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@67cfe07ab17eb78a2f85dbeaef85e0c68cc539a8 # v0.1.22
+      - uses: vibeboot/vibeboot-doctor@f37da6bc4c276e6d2403783dab2f0d901cb70139 # v0.1.23
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
