@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 82 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 82 known fixes/);
+test("error mode knows all 83 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 83 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -700,4 +700,20 @@ test("no browser global finding for useEffect, handlers, functions, typeof guard
     "src/app/page.tsx": "export default function Page() { return <p>hi</p>; }\n",
   });
   assert.deepEqual(winFindings(dir), []);
+});
+
+// P2022 (reproduced Dec 8, 2026 on prisma / @prisma/client 6.19.3 + SQLite: a field added and generated but never pushed)
+test("P2022 column does not exist routes to its own fix, P2021 table errors keep theirs", () => {
+  for (const t of [
+    "PrismaClientKnownRequestError:\nInvalid `prisma.user.findMany()` invocation:\n\nThe column `main.User.plan` does not exist in the current database.",
+    "The column `plan` does not exist in the current database.",
+    "code: 'P2022'",
+  ]) {
+    const r = run([t]);
+    assert.equal(r.status, 0, r.stdout);
+    assert.match(r.stdout.split("\n").find((l) => /^1\. /.test(l)) ?? "", /P2022/, t);
+    assert.match(r.stdout, /fix\/prisma\/p2022/, t);
+  }
+  const r = run(["The table `public.Invoice` does not exist in the current database."]);
+  assert.match(r.stdout.split("\n").find((l) => /^1\. /.test(l)) ?? "", /P2021/, r.stdout);
 });

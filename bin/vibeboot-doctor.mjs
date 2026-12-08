@@ -778,6 +778,26 @@ var PRISMA_ERRORS = [
     prompt: "Prisma throws P2021: the table doesn't exist. Check whether this project uses migrations (prisma/migrations) or db push, then give me the exact command to sync the schema to the database DATABASE_URL points at, and add migrate deploy to the deploy step if migrations are used."
   },
   {
+    // Dec 8, 2026: reproduced on prisma / @prisma/client 6.19.3 + SQLite in a scratch project. Add a field, run prisma generate,
+    // skip db push: findMany() and create() throw P2022 (meta.column "main.User.plan"); a select without the new field still works.
+    // db push fixed it (column had a default). A required column with no default on a table with rows: db push refuses
+    // ("Added the required column ... without a default value. There are 2 rows in this table"). Migrations: migrate status lists the
+    // pending migration on the other database, migrate deploy applies it and the same queries work.
+    id: "p2022",
+    code: "P2022",
+    agent: true,
+    quick: "prisma db push or migrate deploy on the database the app uses",
+    name: "P2022: The column does not exist in the current database",
+    where: "query error",
+    looksLike: "PrismaClientKnownRequestError:\nInvalid `prisma.user.findMany()` invocation:\n\nThe column `main.User.plan` does not exist in the current database.",
+    match: ["the column `", "does not exist in the current database", "p2022", "column does not exist", "does not exist"],
+    means: "Your generated client expects a column the database doesn't have. Someone added a field to schema.prisma and ran prisma generate, but this database never got the change. Queries that read every field fail; a select that skips the new field still works, which is why it can look random.",
+    causes: ["The agent added a field and ran prisma generate, but not db push or a migration", "You migrated your local database, but production (or a preview branch) still runs the old schema", "The deploy builds the new client but never runs prisma migrate deploy", "DATABASE_URL in production points at a different database than you think"],
+    fix: ["Local prototype without migrations: npx prisma db push", "With migrations: npx prisma migrate dev --name add_field locally, commit prisma/migrations, then npx prisma migrate deploy against production", "Run npx prisma migrate status with the production DATABASE_URL to see pending migrations before you deploy", "Adding a required field to a table that already has rows? Give it a @default or make it optional first, or db push and migrate will refuse"],
+    snippet: { file: "package.json", body: '"scripts": {\n  "build": "prisma generate && prisma migrate deploy && next build"\n}' },
+    prompt: "Prisma throws P2022: a column doesn't exist in the current database. Find the field in prisma/schema.prisma that the database is missing, check whether this project uses migrations (prisma/migrations) or db push, and give me the exact command to sync the database DATABASE_URL points at. If migrations are used, make sure the deploy runs prisma migrate deploy. Don't delete the field from the schema and don't use --force-reset or --accept-data-loss."
+  },
+  {
     id: "p2002",
     code: "P2002",
     name: "P2002: Unique constraint failed",
@@ -1583,12 +1603,14 @@ var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
 var DEC5 = { on: "December 5, 2026", iso: "2026-12-05" };
 var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
 var DEC7 = { on: "December 7, 2026", iso: "2026-12-07" };
+var DEC8 = { on: "December 8, 2026", iso: "2026-12-08" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7 }
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7 },
+  prisma: { p2022: DEC8 }
 };
 
 // ../vibeboot-site/src/lib/doctor.ts
@@ -1853,7 +1875,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.23";
+var VERSION = "0.1.24";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
