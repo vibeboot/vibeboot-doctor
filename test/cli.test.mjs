@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const BIN = fileURLToPath(new URL("../bin/vibeboot-doctor.mjs", import.meta.url));
 const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const CLOSING = /^Want these handled from day one\? VibeBoot starters \(SaaS \$49, AI Chatbot \$59, one-time\): https:\/\/vibeboot\.dev\/\?ref=doctor-cli#starters$/;
-const run = (args, opts = {}) => spawnSync(process.execPath, [BIN, ...args], { encoding: "utf8", env: { ...process.env, NO_COLOR: "1" }, ...opts });
+const run = (args, opts = {}) => spawnSync(process.execPath, [BIN, ...args], { encoding: "utf8", env: { ...process.env, NO_COLOR: "1", VIBEBOOT_DOCTOR_NODE: "22.0.0" }, ...opts });
 const lastLine = (s) => s.trimEnd().split("\n").at(-1);
 
 function project(files, { git = false } = {}) {
@@ -716,4 +716,40 @@ test("P2022 column does not exist routes to its own fix, P2021 table errors keep
   }
   const r = run(["The table `public.Invoice` does not exist in the current database."]);
   assert.match(r.stdout.split("\n").find((l) => /^1\. /.test(l)) ?? "", /P2021/, r.stdout);
+});
+
+// Node.js version (reproduced Dec 9, 2026: next 16.4.5 build and dev exit right away on Node 18.20.8 and 20.8.1, engines ">=20.9.0")
+const nodeFindings = (dir) => JSON.parse(run([dir, "--json"]).stdout).findings.filter((f) => /engines\.node|Node\.js older than 20\.9/.test(f.title));
+test("engines.node that can't reach Node 20.9 (or 22+) on Next.js 16 is a WARN; open ranges, no engines and Next 15 are not flagged", () => {
+  const pkg = (node, next = "16.5.0") => JSON.stringify({ dependencies: { next }, ...(node ? { engines: { node } } : {}) });
+  for (const [node, re] of [["18.x", /engines\.node is "18\.x", but next 16\.5\.0 needs Node\.js 20\.9 or newer/], ["^18.17.0", /needs Node\.js 20\.9/], ["~20.8", /needs Node\.js 20\.9/], ["20.x", /only allows Node\.js 20 or older/], ["^20.9.0", /end of life on April 30, 2026/]]) {
+    const f = nodeFindings(project({ "package.json": pkg(node) }));
+    assert.equal(f.length, 1, node); assert.equal(f[0].severity, "warn", node); assert.match(f[0].title, re, node);
+  }
+  for (const node of [">=18", ">=20.9.0", "22.x", "20.x || 22.x", "*", "lts", undefined]) assert.deepEqual(nodeFindings(project({ "package.json": pkg(node) })), [], String(node));
+  assert.deepEqual(nodeFindings(project({ "package.json": pkg("18.x", "15.5.0") })), []);
+});
+
+test(".nvmrc, .node-version, .tool-versions and GitHub Actions below Node 20.9 are one WARN with file:line; 20.9+, 22 and matrix expressions are not", () => {
+  const PKG16 = JSON.stringify({ dependencies: { next: "16.5.0" } });
+  const wf = "jobs:\n  b:\n    strategy:\n      matrix:\n        node: [18, 20, 22]\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{ matrix.node }}\n      - uses: actions/setup-node@v4\n        with:\n          node-version: '18.x' # old\n";
+  const f = nodeFindings(nested({ "package.json": PKG16, ".nvmrc": "v18.20.4\n", ".node-version": "lts/hydrogen\n", ".tool-versions": "python 3.12\nnodejs 20.8.1\n", ".github/workflows/ci.yml": wf }));
+  assert.equal(f.length, 1, JSON.stringify(f)); assert.equal(f[0].severity, "warn");
+  assert.equal(f[0].title, "Node.js older than 20.9 set in .nvmrc (v18.20.4), .node-version (lts/hydrogen), .tool-versions (20.8.1), .github/workflows/ci.yml:5 (18), .github/workflows/ci.yml:12 (18.x)");
+  assert.match(f[0].detail, /For Next\.js, Node\.js version ">=20\.9\.0" is required/);
+  const ok = "jobs:\n  b:\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${{ matrix.node }}\n          node-version-file: .nvmrc\n      - with:\n          node-version: 22\n";
+  assert.deepEqual(nodeFindings(nested({ "package.json": PKG16, ".nvmrc": "22\n", ".node-version": "20.9.0\n", ".tool-versions": "nodejs 24.1.0\n", ".github/workflows/ci.yml": ok })), []);
+  assert.deepEqual(nodeFindings(nested({ "package.json": JSON.stringify({ dependencies: { next: "15.5.0" } }), ".nvmrc": "18\n" })), []);
+});
+
+test("running the Doctor itself on Node below 20.9 in a Next.js 16 project is a WARN; 20.9 and newer, or Next 15, are not", () => {
+  const dir = project({ "package.json": PKG });
+  const at = (v, d = dir) => JSON.parse(run([d, "--json"], { env: { ...process.env, NO_COLOR: "1", VIBEBOOT_DOCTOR_NODE: v } }).stdout).findings.filter((f) => /^This shell runs Node\.js/.test(f.title));
+  const f = at("18.20.8");
+  assert.equal(f.length, 1); assert.equal(f[0].severity, "warn");
+  assert.equal(f[0].title, "This shell runs Node.js 18.20.8, and Next.js 16 needs 20.9 or newer");
+  assert.match(f[0].detail, /You are using Node\.js 18\.20\.8\. For Next\.js, Node\.js version ">=20\.9\.0" is required\./);
+  assert.equal(at("20.8.1").length, 1);
+  for (const v of ["20.9.0", "22.0.0", "24.11.1"]) assert.deepEqual(at(v), [], v);
+  assert.deepEqual(at("18.20.8", project({ "package.json": JSON.stringify({ dependencies: { next: "15.5.0" } }) })), []);
 });

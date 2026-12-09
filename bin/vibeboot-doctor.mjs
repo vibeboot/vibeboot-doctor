@@ -1682,6 +1682,67 @@ function cmp(a, b) {
   return a.major - b[0] || a.minor - b[1] || a.patch - b[2];
 }
 var show = (name, spec) => `${name} ${spec}`;
+var NEXT_NODE_MIN = [20, 9, 0];
+var NEXT_NODE_ERROR = 'You are using Node.js 18.20.8. For Next.js, Node.js version ">=20.9.0" is required.';
+var vnum = (a, b = 0, c2 = 0) => a * 1e6 + b * 1e3 + c2;
+function nodeRangeMax(spec) {
+  const INF = Infinity;
+  let best = -1;
+  for (const altRaw of spec.split("||")) {
+    const alt = altRaw.trim().replace(/^v/, "");
+    let lo = 0, hi = INF;
+    const hy = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?\s+-\s+v?(\d+)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?$/.exec(alt);
+    const toks = hy ? [] : alt.split(/\s+/).filter(Boolean);
+    if (hy) {
+      lo = vnum(+hy[1], +(hy[2] ?? 0), +(hy[3] ?? 0));
+      hi = hy[5] && /\d/.test(hy[5]) ? hy[6] && /\d/.test(hy[6]) ? vnum(+hy[4], +hy[5], +hy[6]) + 1 : vnum(+hy[4], +hy[5] + 1) : vnum(+hy[4] + 1);
+    }
+    for (const t of toks) {
+      const m = /^(\^|~|>=|<=|>|<|=)?v?(\d+|x|\*)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?(?:-[0-9A-Za-z.-]+)?$/.exec(t);
+      if (!m) {
+        if (/^(\*|x|latest)$/i.test(t)) continue;
+        return null;
+      }
+      const op = m[1] ?? "";
+      if (!/\d/.test(m[2])) continue;
+      const a = +m[2], bx = m[3] === void 0 || !/\d/.test(m[3]), cx = m[4] === void 0 || !/\d/.test(m[4]);
+      const b = bx ? 0 : +m[3], c2 = cx ? 0 : +m[4];
+      const v = vnum(a, b, c2);
+      const next = bx ? vnum(a + 1) : cx ? vnum(a, b + 1) : v + 1;
+      if (op === ">=") lo = Math.max(lo, v);
+      else if (op === ">") lo = Math.max(lo, next);
+      else if (op === "<") hi = Math.min(hi, v);
+      else if (op === "<=") hi = Math.min(hi, next);
+      else if (op === "^") {
+        lo = Math.max(lo, v);
+        hi = Math.min(hi, a > 0 ? vnum(a + 1) : bx ? vnum(1) : vnum(0, b + 1));
+      } else if (op === "~") {
+        lo = Math.max(lo, v);
+        hi = Math.min(hi, bx ? vnum(a + 1) : vnum(a, b + 1));
+      } else {
+        lo = Math.max(lo, v);
+        hi = Math.min(hi, next);
+      }
+    }
+    if (hi > lo) best = Math.max(best, hi);
+  }
+  return best < 0 ? null : best;
+}
+function nodeVersionFileMax(text) {
+  const line = text.split(/\r?\n/).map((l2) => l2.replace(/#.*/, "").trim()).find((l2) => /^(?:nodejs\s+|node\s+)?\S/.test(l2) && (!/\s/.test(l2) || /^(?:nodejs|node)\s/.test(l2)));
+  if (!line) return null;
+  const v = line.replace(/^(?:nodejs|node)\s+/, "").trim();
+  const lts = { argon: 4, boron: 6, carbon: 8, dubnium: 10, erbium: 12, fermium: 14, gallium: 16, hydrogen: 18, iron: 20, jod: 22, krypton: 24 };
+  const l = /^lts\/([a-z]+)$/i.exec(v);
+  if (l) {
+    const maj = lts[l[1].toLowerCase()];
+    return maj ? { shown: v, max: vnum(maj + 1) } : null;
+  }
+  const max = /^v?\d+(?:\.\d+){0,2}$/.test(v) ? nodeRangeMax(v) : null;
+  return max == null ? null : { shown: v, max };
+}
+var belowNextNode = (max) => max <= vnum(...NEXT_NODE_MIN);
+var below22 = (max) => max <= vnum(22);
 function checkPackageJson(text) {
   let pkg;
   try {
@@ -1768,6 +1829,24 @@ function checkPackageJson(text) {
           cta: FIXER.nextjs.cta
         });
     }
+    const en = pkg.engines && typeof pkg.engines.node === "string" ? pkg.engines.node : null;
+    const nmax = en && v && v.major >= 16 ? nodeRangeMax(en) : null;
+    if (en && nmax != null && belowNextNode(nmax))
+      out2.push({
+        severity: "warn",
+        title: `engines.node is "${en}", but ${show("next", spec)} needs Node.js 20.9 or newer`,
+        detail: `Next.js 16 checks the Node version before doing anything, so next build and next dev stop right away on older Node (checked Dec 9, 2026 on next 16.4.5 with Node 18.20.8 and 20.8.1). The error reads: ${NEXT_NODE_ERROR} Hosts that read engines.node pick a Node from this range, and Vercel uses it over the project setting.`,
+        fix: ['Set "engines": { "node": ">=22" } in package.json (or "24.x" to stay on one major)', "Match it in .nvmrc and in CI (actions/setup-node node-version), then run nvm use, npm ci and npm run build", "Commit package.json and package-lock.json together"],
+        link: { href: "https://vercel.com/docs/functions/runtimes/node-js/node-js-versions", label: "Node.js versions Vercel offers" }
+      });
+    else if (en && nmax != null && below22(nmax))
+      out2.push({
+        severity: "warn",
+        title: `engines.node "${en}" only allows Node.js 20 or older, and Node 20 reached end of life on April 30, 2026`,
+        detail: "Node 20 gets no more security fixes, and Vercel now offers only 22.x, 24.x and 26.x (checked Dec 9, 2026). It uses engines.node over the project setting, so this range matches none of them.",
+        fix: ['Set "engines": { "node": ">=22" } in package.json (or "24.x" to stay on one major)', "Match it in .nvmrc and in CI (actions/setup-node node-version), then run nvm use, npm ci and npm run build"],
+        link: { href: "https://vercel.com/docs/functions/runtimes/node-js/node-js-versions", label: "Node.js versions Vercel offers" }
+      });
     const esl = deps["eslint-config-next"];
     const ev = esl ? parseVer(esl) : null;
     if (v && ev && (ev.major !== v.major || ev.minor !== v.minor || ev.patch !== v.patch))
@@ -1875,7 +1954,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.24";
+var VERSION = "0.1.25";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2322,6 +2401,51 @@ function projectMode(dir, json) {
   else if (personal.length) {
     const exposed = (inGitRepo(abs) ? gitNotIgnored(abs, personal) : null) ?? personal.filter((n2) => !gitignoreCovers(readIf(path.join(abs, ".gitignore")) ?? "", n2));
     if (exposed.length) findings.push({ severity: "warn", title: `.gitignore doesn't cover ${exposed.join(", ")}`, detail: `${exposed.length === 1 ? "This is a personal Claude Code file" : "These are personal Claude Code files"} (your own permissions, allowed commands or notes), so one git add . would commit ${exposed.length === 1 ? "it" : "them"} for everyone.`, fix: [`Add ${exposed.join(" and ")} to .gitignore`, `Check with: git check-ignore -v ${exposed[0]}`], file: ".gitignore" });
+  }
+  const nextMajor = (() => {
+    try {
+      const j = JSON.parse(pkgText);
+      const sp = j?.dependencies?.next ?? j?.devDependencies?.next;
+      return typeof sp === "string" ? parseVer(sp)?.major ?? null : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (nextMajor != null && nextMajor >= 16) {
+    const old = [];
+    for (const n2 of [".nvmrc", ".node-version", ".tool-versions"]) {
+      const t = readIf(path.join(abs, n2));
+      if (t == null) continue;
+      const r = nodeVersionFileMax(t);
+      if (r && belowNextNode(r.max)) old.push(`${n2} (${r.shown})`);
+    }
+    const wfDir = path.join(abs, ".github", "workflows");
+    let wfs = [];
+    try {
+      wfs = fs.readdirSync(wfDir).filter((n2) => /\.ya?ml$/.test(n2)).sort();
+    } catch {
+    }
+    for (const n2 of wfs) {
+      const t = readIf(path.join(wfDir, n2));
+      if (t == null) continue;
+      t.split(/\r?\n/).forEach((line, i) => {
+        const m = /^\s*(?:-\s+)?(node-version|node_version|node)\s*:\s*([^#]+?)\s*(?:#.*)?$/.exec(line);
+        if (!m || m[2].includes("${{")) return;
+        const items = m[2].startsWith("[") ? m[2].replace(/^\[|\]$/g, "").split(",") : [m[2]];
+        const bad = items.map((x) => x.trim().replace(/^["']|["']$/g, "")).filter((x) => {
+          if (!x) return false;
+          const r = nodeVersionFileMax(x)?.max ?? nodeRangeMax(x);
+          return r != null && belowNextNode(r);
+        });
+        if (bad.length) old.push(`.github/workflows/${n2}:${i + 1} (${bad.join(", ")})`);
+      });
+    }
+    if (old.length)
+      findings.push({ severity: "warn", title: `Node.js older than 20.9 set in ${old.join(", ")}`, detail: `Next.js ${nextMajor} needs Node.js 20.9 or newer, so next build and next dev stop right away wherever these files pick the version: nvm use, CI and some hosts read them (checked on next 16.4.5 with Node 18.20.8 and 20.8.1). The error reads: ${NEXT_NODE_ERROR}`, fix: ["Use Node 22 or 24: put 22 in .nvmrc (or .node-version), node-version: 22 in actions/setup-node", 'Set "engines": { "node": ">=22" } in package.json so every place agrees', "Then nvm use, npm ci and npm run build"], file: old[0].split(" ")[0].replace(/:\d+$/, "") });
+    const nodeNow = /^\d+\.\d+\.\d+$/.test(process.env.VIBEBOOT_DOCTOR_NODE ?? "") ? process.env.VIBEBOOT_DOCTOR_NODE : process.versions.node;
+    const [ma, mi] = nodeNow.split(".").map(Number);
+    if (ma < 20 || ma === 20 && mi < 9)
+      findings.push({ severity: "warn", title: `This shell runs Node.js ${nodeNow}, and Next.js ${nextMajor} needs 20.9 or newer`, detail: `npm run build and npm run dev stop here before building anything. The error reads: ${NEXT_NODE_ERROR.replace("18.20.8", nodeNow)}`, fix: ["Install Node 22 or 24 (nvm install 22 && nvm use 22), then npm ci and npm run build"] });
   }
   const lockText = readIf(path.join(abs, "package-lock.json"));
   if (lockText != null && !("error" in pkg)) {

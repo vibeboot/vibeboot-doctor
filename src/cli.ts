@@ -4,9 +4,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
-import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, type Hit, type PkgFinding } from "@/lib/doctor";
+import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, parseVer, nodeRangeMax, nodeVersionFileMax, belowNextNode, NEXT_NODE_ERROR, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.24";
+const VERSION = "0.1.25";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -447,6 +447,36 @@ function projectMode(dir: string, json: boolean) {
     const exposed = (inGitRepo(abs) ? gitNotIgnored(abs, personal) : null)
       ?? personal.filter((n) => !gitignoreCovers(readIf(path.join(abs, ".gitignore")) ?? "", n));
     if (exposed.length) findings.push({ severity: "warn", title: `.gitignore doesn't cover ${exposed.join(", ")}`, detail: `${exposed.length === 1 ? "This is a personal Claude Code file" : "These are personal Claude Code files"} (your own permissions, allowed commands or notes), so one git add . would commit ${exposed.length === 1 ? "it" : "them"} for everyone.`, fix: [`Add ${exposed.join(" and ")} to .gitignore`, `Check with: git check-ignore -v ${exposed[0]}`], file: ".gitignore" });
+  }
+
+  // Node.js version: .nvmrc, .node-version, .tool-versions, GitHub Actions and the Node running this command (Dec 9, 2026).
+  // next 16 refuses to run below 20.9 (checked on next 16.4.5 with Node 18.20.8 and 20.8.1: next build exits right away).
+  const nextMajor = (() => { try { const j = JSON.parse(pkgText); const sp = j?.dependencies?.next ?? j?.devDependencies?.next; return typeof sp === "string" ? parseVer(sp)?.major ?? null : null; } catch { return null; } })();
+  if (nextMajor != null && nextMajor >= 16) {
+    const old: string[] = [];
+    for (const n of [".nvmrc", ".node-version", ".tool-versions"]) {
+      const t = readIf(path.join(abs, n)); if (t == null) continue;
+      const r = nodeVersionFileMax(t);
+      if (r && belowNextNode(r.max)) old.push(`${n} (${r.shown})`);
+    }
+    const wfDir = path.join(abs, ".github", "workflows");
+    let wfs: string[] = []; try { wfs = fs.readdirSync(wfDir).filter((n) => /\.ya?ml$/.test(n)).sort(); } catch { /* no workflows */ }
+    for (const n of wfs) {
+      const t = readIf(path.join(wfDir, n)); if (t == null) continue;
+      t.split(/\r?\n/).forEach((line, i) => {
+        const m = /^\s*(?:-\s+)?(node-version|node_version|node)\s*:\s*([^#]+?)\s*(?:#.*)?$/.exec(line);
+        if (!m || m[2].includes("${{")) return;
+        const items = m[2].startsWith("[") ? m[2].replace(/^\[|\]$/g, "").split(",") : [m[2]];
+        const bad = items.map((x) => x.trim().replace(/^["']|["']$/g, "")).filter((x) => { if (!x) return false; const r = nodeVersionFileMax(x)?.max ?? nodeRangeMax(x); return r != null && belowNextNode(r); });
+        if (bad.length) old.push(`.github/workflows/${n}:${i + 1} (${bad.join(", ")})`);
+      });
+    }
+    if (old.length)
+      findings.push({ severity: "warn", title: `Node.js older than 20.9 set in ${old.join(", ")}`, detail: `Next.js ${nextMajor} needs Node.js 20.9 or newer, so next build and next dev stop right away wherever these files pick the version: nvm use, CI and some hosts read them (checked on next 16.4.5 with Node 18.20.8 and 20.8.1). The error reads: ${NEXT_NODE_ERROR}`, fix: ["Use Node 22 or 24: put 22 in .nvmrc (or .node-version), node-version: 22 in actions/setup-node", "Set \"engines\": { \"node\": \">=22\" } in package.json so every place agrees", "Then nvm use, npm ci and npm run build"], file: old[0].split(" ")[0].replace(/:\d+$/, "") });
+    const nodeNow = /^\d+\.\d+\.\d+$/.test(process.env.VIBEBOOT_DOCTOR_NODE ?? "") ? process.env.VIBEBOOT_DOCTOR_NODE! : process.versions.node; // env override for tests
+    const [ma, mi] = nodeNow.split(".").map(Number);
+    if (ma < 20 || (ma === 20 && mi < 9))
+      findings.push({ severity: "warn", title: `This shell runs Node.js ${nodeNow}, and Next.js ${nextMajor} needs 20.9 or newer`, detail: `npm run build and npm run dev stop here before building anything. The error reads: ${NEXT_NODE_ERROR.replace("18.20.8", nodeNow)}`, fix: ["Install Node 22 or 24 (nvm install 22 && nvm use 22), then npm ci and npm run build"] });
   }
 
   // Dependency install scripts npm 12 will skip (allowScripts). Only with a package-lock.json, the file npm itself reads.
