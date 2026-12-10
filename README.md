@@ -37,6 +37,7 @@ Node 18 or newer. No dependencies. It runs offline, uploads nothing, and never p
 | Dependency install scripts in `package-lock.json` that `allowScripts` in `package.json` doesn't cover (same matching as npm 12.2.3: name only, exact pins and `||` lists count, ranges and tags don't) | npm 12 skips them and still exits 0, so a native binary or the Prisma client is missing on the next machine or CI image (npm 11.16 and newer only warn). A warning when Prisma is uncovered and you have no own `prisma generate` script |
 | `window`, `document`, `localStorage`, `sessionStorage` or `navigator` read in the initial value of `useState` (also the lazy `() =>` form) in a `"use client"` file, or at the top level of a file (useEffect, event handlers, functions and `typeof` checks skipped) | Next.js renders Client Components on the server too, so a static page fails `next build` with `ReferenceError: window is not defined` (checked on Next.js 16.4.5 with React 19.3). Top level reads outside `"use client"` files are a note, since a file only loaded through `next/dynamic` with `ssr: false` is fine |
 | A Node.js version older than Next.js 16 needs: `engines.node` that can't reach 20.9 (or only allows Node 20), and `.nvmrc`, `.node-version`, `.tool-versions` or GitHub Actions `node-version` values below 20.9, plus the Node running the Doctor itself (Next.js 15 and older skipped) | Next.js 16 needs Node.js 20.9 or newer, so `next build` and `next dev` stop right away with `You are using Node.js 18.20.8. For Next.js, Node.js version ">=20.9.0" is required.` (checked on Next.js 16.4.5 with Node 18.20.8 and 20.8.1). Node 20 reached end of life on April 30, 2026, and Vercel picks the Node version from `engines.node` and only offers 22.x, 24.x and 26.x |
+| A `.ts` or `.tsx` test (or vitest / jest / playwright config or setup file) that imports `vitest`, `@jest/globals` or `@playwright/test` when no `package.json` up to the project root lists it and it isn't in `node_modules`, and `tsconfig.json` includes the file (`include` / `exclude` honored, JS tests skipped) | `next build` type checks test files too, so it stops with `Cannot find module 'vitest' or its corresponding type declarations` and `Failed to type check` (checked Dec 10, 2026 on Next.js 16.4.5 with Vitest tests copied into a fresh app). For Vitest the fix says `vitest@4`: Vitest 5 wants `@types/node` 22 or newer and create-next-app still adds 20, so a plain install stops with ERESOLVE |
 | Stripe installed | Points you at the raw-body check for webhook signatures |
 
 Each finding links to the full write-up at [vibeboot.dev/fix](https://vibeboot.dev/fix?ref=github), with a copy-paste prompt for your agent.
@@ -60,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: vibeboot/vibeboot-doctor@13bc79d6440a7eea4ec263fd81a5bc7a42549c8f # v0.1.25
+      - uses: vibeboot/vibeboot-doctor@eef9eeec0a9578e0a3212711da3496c0f5caf289 # v0.1.26
 ```
 
 The example pins a full commit SHA, so a new Doctor version never changes your CI until you bump it. To update, swap in the SHA of a newer commit from the [commit list](https://github.com/vibeboot/vibeboot-doctor/commits/main). If you'd rather always run the latest, use `@main`.
