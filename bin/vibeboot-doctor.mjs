@@ -1954,7 +1954,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.25";
+var VERSION = "0.1.26";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2343,6 +2343,77 @@ function findUncoveredInstallScripts(pkgText, lockText, platform = process.platf
 var isScriptFile = (rel) => /(?:^|\/)(?:prisma|scripts?)\/|(?:^|\/)seed\.[cm]?[jt]s$/.test(rel);
 var isTestFile = (rel) => /(?:^|\/)(?:__tests__|tests?|e2e|fixtures?|__mocks__)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(rel);
 var isClientFile = (text) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use client["']/.test(text);
+var TEST_RUNNERS = ["vitest", "@jest/globals", "@playwright/test"];
+var isRunnerFile = (rel) => /\.[cm]?tsx?$/.test(rel) && !/\.d\.[cm]?ts$/.test(rel) && (isTestFile(rel) || /(?:^|\/)(?:vitest|vite|jest|playwright)\.(?:config|setup|workspace)[\w.-]*\.[cm]?tsx?$/.test(rel));
+function findRunnerImports(text) {
+  const t = stripComments(text);
+  const out2 = [];
+  const re = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](vitest|@jest\/globals|@playwright\/test)(?:\/[^"'\s]*)?["']/g;
+  for (let m; m = re.exec(t); ) if (!out2.some((o) => o.pkg === m[1])) out2.push({ line: t.slice(0, m.index).split("\n").length, pkg: m[1] });
+  return out2;
+}
+function parseJsonc(text) {
+  let out2 = "", i = 0;
+  while (i < text.length) {
+    const c2 = text[i];
+    if (c2 === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out2 += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c2 === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+    } else if (c2 === "/" && text[i + 1] === "*") {
+      const e = text.indexOf("*/", i + 2);
+      i = e < 0 ? text.length : e + 2;
+    } else {
+      out2 += c2;
+      i++;
+    }
+  }
+  return JSON.parse(out2.replace(/,(\s*[}\]])/g, "$1"));
+}
+var tsGlob = (pat) => {
+  const p = pat.replace(/^\.\//, "").replace(/\/+$/, "");
+  const segs = p.split("/");
+  if (!/[*?]/.test(p) && !/\.[a-z0-9]+$/i.test(segs[segs.length - 1])) return (rel) => rel === p || rel.startsWith(p + "/");
+  const re = new RegExp("^" + segs.map((seg, i) => {
+    const last = i === segs.length - 1;
+    if (seg === "**") return last ? ".*" : "(?:[^/]+/)*";
+    return seg.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]") + (last ? "" : "/");
+  }).join("") + "$");
+  return (rel) => re.test(rel);
+};
+function tsconfigCovers(tsText, rel) {
+  if (tsText == null) return null;
+  let j;
+  try {
+    j = parseJsonc(tsText);
+  } catch {
+    return null;
+  }
+  if (!j || typeof j !== "object") return null;
+  if (j.include === void 0 && j.extends !== void 0) return null;
+  const inc = Array.isArray(j.include) ? j.include.filter((x) => typeof x === "string") : j.files ? [] : ["**/*"];
+  const exc = Array.isArray(j.exclude) ? j.exclude.filter((x) => typeof x === "string") : [];
+  const files = Array.isArray(j.files) ? j.files.filter((x) => typeof x === "string").map((f) => f.replace(/^\.\//, "")) : [];
+  if (files.includes(rel)) return true;
+  return inc.some((p) => tsGlob(p)(rel)) && !exc.some((p) => tsGlob(p)(rel));
+}
+function runnerAvailable(abs, from, pkgName) {
+  for (let d = from; ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, "node_modules", pkgName, "package.json"))) return true;
+    if (d.length > abs.length && d.startsWith(abs)) {
+      const t = readIf(path.join(d, "package.json"));
+      if (t) try {
+        const j = JSON.parse(t);
+        if (["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].some((k) => j?.[k]?.[pkgName])) return true;
+      } catch {
+      }
+    }
+    if (path.dirname(d) === d) return false;
+  }
+}
 function sourceFiles(root, max = 4e3) {
   const outFiles = [];
   const stack = [""];
@@ -2479,6 +2550,7 @@ function projectMode(dir, json) {
   const prismaLocal = [], prismaFiles = [];
   const serverEnvInClient = [];
   const browserState = [], browserTopClient = [], browserTopOther = [];
+  const runnerImports = [];
   const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n2) => fs.existsSync(path.join(abs, n2)));
   const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
   const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
@@ -2505,6 +2577,7 @@ function projectMode(dir, json) {
       if (h.local) prismaLocal.push(`${f}:${h.line}`);
       else if (!prismaFiles.some((p) => p.at.startsWith(`${f}:`))) prismaFiles.push({ at: `${f}:${h.line}`, cached: h.cached });
     }
+    if (isRunnerFile(f) && /vitest|@jest\/globals|@playwright\/test/.test(t)) for (const h of findRunnerImports(t)) runnerImports.push({ file: f, line: h.line, pkg: h.pkg });
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}\u2026)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -2542,6 +2615,32 @@ function projectMode(dir, json) {
   const uncached = prismaFiles.filter((p) => !p.cached);
   if (stack.includes("Next.js") && uncached.length) findings.push({ severity: "info", title: `PrismaClient without the globalThis cache: ${where(uncached.map((p) => p.at))}`, detail: "In next dev every save of this file runs it again and makes another client with its own pool (checked on Next.js 16.4.5 with Prisma 6.19.3: 3 saves made 3 more clients; with the cache, none). Production builds run it once, but a long dev session can hit P2024 or too many clients already.", fix: prismaFix.slice(0, 1), file: uncached[0].at.split(":")[0], url: p2024 });
   if (rawBody.length) findings.push({ severity: "warn", title: `Stripe webhook verified against a parsed body: ${where(rawBody.map((r) => r.at))}`, detail: `constructEvent gets ${rawBody[0].why}. Stripe signs the exact bytes it sent, so every event fails with No signatures found matching the expected signature (or Webhook payload must be provided as a string or a Buffer, or Body is unusable), the route returns 400 and no subscription is ever saved (checked with stripe 23.0.0).`, fix: ["Read the body once as text: const body = await req.text(), then stripe.webhooks.constructEvent(body, signature, secret)", "Don't call req.json() before it; use event.data.object after verification instead", "Pages Router: export const config = { api: { bodyParser: false } } and pass the raw Buffer"], file: rawBody[0].at.split(":")[0], url: ref("/fix/stripe/missing-raw-body") });
+  if (runnerImports.length && !("error" in pkg)) {
+    const declared = (() => {
+      try {
+        const j = JSON.parse(pkgText);
+        return new Set(["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].flatMap((k) => Object.keys(j?.[k] ?? {})));
+      } catch {
+        return /* @__PURE__ */ new Set();
+      }
+    })();
+    const tsText = readIf(path.join(abs, "tsconfig.json"));
+    const missing = TEST_RUNNERS.filter((r) => !declared.has(r));
+    for (const r of missing) {
+      const hits = runnerImports.filter((h) => h.pkg === r && tsconfigCovers(tsText, h.file) === true && !runnerAvailable(abs, path.dirname(path.join(abs, h.file)), r));
+      if (!hits.length) continue;
+      const at = hits.map((h) => `${h.file}:${h.line}`);
+      const isNext = stack.includes("Next.js");
+      const install = r === "vitest" ? "npm install --save-dev vitest@4 (Vitest 5 wants @types/node 22 or newer, and create-next-app still adds @types/node 20, so a plain npm install --save-dev vitest stops with ERESOLVE)" : `npm install --save-dev ${r}`;
+      findings.push({
+        severity: "warn",
+        title: `Tests import ${r}, which isn't installed: ${where(at)}`,
+        detail: `${r} isn't in package.json, and tsconfig.json type checks ${hits.length === 1 ? "this file" : "these files"}, so ${isNext ? "next build" : "tsc"} stops with: Cannot find module '${r}' or its corresponding type declarations${isNext ? ", then Failed to type check (checked on next 16.4.5 with tests copied into a fresh app)" : ""}. ${r === "vitest" ? "npm test has nothing to run either." : ""}`.trim(),
+        fix: [install, ...r === "vitest" ? ['Add a vitest.config.mts that maps @/ to src/ (resolve.alias) if the tests import @/ paths, and "test": "vitest run" to scripts'] : [], "Or, if you don't want these tests, delete them or add their folder to exclude in tsconfig.json"],
+        file: hits[0].file
+      });
+    }
+  }
   for (const n2 of ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"]) {
     const t = readIf(path.join(abs, n2));
     if (t == null || !looksLikeMiddleware(t)) continue;
@@ -2613,20 +2712,25 @@ main().then((c2) => process.exit(c2), (e) => {
 });
 export {
   CLIENT_ENV_OK,
+  TEST_RUNNERS,
   blankNonCode,
   findAiRouteLimits,
   findBrowserGlobals,
   findEnvDestructures,
   findParsedWebhookBodies,
   findPrismaClients,
+  findRunnerImports,
   findServerEnvReads,
   findStripePriceIds,
   findTextStreamLoops,
   findUncoveredInstallScripts,
   isClientFile,
+  isRunnerFile,
   isScriptFile,
   isSegmentFile,
   isTestFile,
   nextConfigEnvKeys,
-  stripComments
+  parseJsonc,
+  stripComments,
+  tsconfigCovers
 };

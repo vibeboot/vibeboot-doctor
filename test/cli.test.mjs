@@ -753,3 +753,60 @@ test("running the Doctor itself on Node below 20.9 in a Next.js 16 project is a 
   for (const v of ["20.9.0", "22.0.0", "24.11.1"]) assert.deepEqual(at(v), [], v);
   assert.deepEqual(at("18.20.8", project({ "package.json": JSON.stringify({ dependencies: { next: "15.5.0" } }) })), []);
 });
+
+// Dec 10, 2026: tests that import a test runner the project doesn't have make next build fail its type check.
+function tree(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vbd-"));
+  for (const [n, c] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, n)), { recursive: true }); fs.writeFileSync(path.join(dir, n), c); }
+  return dir;
+}
+const NEXT_TSCONFIG = `{
+  // create-next-app style, with comments and a trailing comma
+  "compilerOptions": { "strict": true, "paths": { "@/*": ["./src/*"] }, },
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+  "exclude": ["node_modules"],
+}`;
+const VTEST = `import { describe, it, expect } from "vitest";\ndescribe("x", () => it("y", () => expect(1).toBe(1)));\n`;
+
+test("tests importing vitest without vitest installed or declared are a WARN with file:line and the vitest@4 install", () => {
+  const dir = tree({ "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "tests/billing.test.ts": "// billing\n" + VTEST, "src/lib/a.ts": "export const a = 1;\n" });
+  const r = run([dir, "--json"]);
+  const f = JSON.parse(r.stdout).findings.find((x) => /^Tests import vitest, which isn't installed/.test(x.title));
+  assert.ok(f, r.stdout);
+  assert.equal(f.severity, "warn");
+  assert.match(f.title, /tests\/billing\.test\.ts:2/);
+  assert.match(f.detail, /Cannot find module 'vitest' or its corresponding type declarations, then Failed to type check/);
+  assert.ok(f.fix.some((x) => x.startsWith("npm install --save-dev vitest@4")));
+});
+
+test("no runner WARN when vitest is declared, resolvable, excluded or outside include, in JS tests, or only in a comment", () => {
+  const cases = [
+    { "package.json": JSON.stringify({ dependencies: { next: "16.5.0" }, devDependencies: { vitest: "^4.1.12" } }), "tsconfig.json": NEXT_TSCONFIG, "tests/a.test.ts": VTEST },
+    { "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "tests/a.test.ts": VTEST, "node_modules/vitest/package.json": "{\"name\":\"vitest\"}" },
+    { "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG.replace('"exclude": ["node_modules"]', '"exclude": ["node_modules", "tests"]'), "tests/a.test.ts": VTEST },
+    { "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG.replace('"exclude": ["node_modules"]', '"exclude": ["node_modules", "**/*.test.ts"]'), "tests/a.test.ts": VTEST },
+    { "package.json": PKG, "tsconfig.json": '{ "include": ["src"] }', "tests/a.test.ts": VTEST },
+    { "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "tests/a.test.js": VTEST },
+    { "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "tests/a.test.ts": "// import { it } from \"vitest\";\nexport {};\n" },
+    { "package.json": PKG, "tests/a.test.ts": VTEST },
+  ];
+  cases.forEach((files, i) => {
+    const r = run([tree(files), "--json"]);
+    const hit = JSON.parse(r.stdout).findings.filter((x) => /^Tests import /.test(x.title));
+    assert.equal(hit.length, 0, `case ${i}: ${JSON.stringify(hit)}`);
+  });
+});
+
+test("@playwright/test and @jest/globals imports without the package are WARNs too, with their own install line", () => {
+  const dir = tree({ "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "e2e/home.spec.ts": "import { test } from '@playwright/test';\ntest('x', async () => {});\n", "src/__tests__/a.test.tsx": "import { expect, it } from \"@jest/globals\";\nit('x', () => expect(1).toBe(1));\n" });
+  const fs2 = JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /^Tests import /.test(x.title));
+  assert.deepEqual(fs2.map((x) => x.title.split(",")[0]).sort(), ["Tests import @jest/globals", "Tests import @playwright/test"]);
+  assert.ok(fs2.find((x) => x.title.includes("@playwright/test")).fix.includes("npm install --save-dev @playwright/test"));
+  assert.match(fs2.find((x) => x.title.includes("@jest/globals")).title, /src\/__tests__\/a\.test\.tsx:1/);
+});
+
+test("a nested test project with its own package.json declaring the runner is not flagged", () => {
+  const dir = tree({ "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "e2e/package.json": JSON.stringify({ devDependencies: { "@playwright/test": "^1.41.2" } }), "e2e/tests/a.spec.ts": "import { test } from '@playwright/test';\n" });
+  const hit = JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /^Tests import /.test(x.title));
+  assert.equal(hit.length, 0, JSON.stringify(hit));
+});
