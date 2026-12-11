@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 83 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 83 known fixes/);
+test("error mode knows all 84 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 84 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -809,4 +809,31 @@ test("a nested test project with its own package.json declaring the runner is no
   const dir = tree({ "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "e2e/package.json": JSON.stringify({ devDependencies: { "@playwright/test": "^1.41.2" } }), "e2e/tests/a.spec.ts": "import { test } from '@playwright/test';\n" });
   const hit = JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /^Tests import /.test(x.title));
   assert.equal(hit.length, 0, JSON.stringify(hit));
+});
+
+// Dec 11, 2026: error mode routes a missing test runner to the new fix page instead of the generic missing package fix or the Stripe 404.
+test("missing test runner errors route to test-runner-not-installed", () => {
+  for (const t of [
+    "tests/billing-portal.test.ts(4,75): error TS2307: Cannot find module 'vitest' or its corresponding type declarations.",
+    "vitest.config.mts(4,30): error TS2307: Cannot find module 'vitest/config' or its corresponding type declarations.",
+    "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'vitest' imported from /app/node_modules/.vite-temp/vitest.config.mts.timestamp-1.mjs",
+    "__tests__/x.test.ts(1,38): error TS2307: Cannot find module '@jest/globals' or its corresponding type declarations.",
+    "e2e/home.spec.ts(1,30): error TS2307: Cannot find module '@playwright/test' or its corresponding type declarations.",
+    "> vitest run\nsh: 1: vitest: not found",
+  ]) {
+    const r = run(["--json", t]);
+    const top = JSON.parse(r.stdout).matches[0];
+    assert.equal(top?.id, "test-runner-not-installed", t);
+  }
+  for (const t of ["Cannot find module 'stripe'", "Cannot find module 'vitest-mock-extended'", "./src/lib/stripe.ts:1:1\nError: Module not found: Can't resolve 'stripe'"]) {
+    assert.equal(JSON.parse(run(["--json", t]).stdout).matches[0]?.id, "module-not-found-package", t);
+  }
+  assert.equal(JSON.parse(run(["--json", "Webhook delivery failed: HTTP status code 404 (Not Found)"]).stdout).matches[0]?.id, "not-found-404");
+});
+
+test("the runner WARN links to the test runner fix page", () => {
+  const dir = tree({ "package.json": PKG, "tsconfig.json": NEXT_TSCONFIG, "tests/billing.test.ts": VTEST });
+  const f = JSON.parse(run([dir, "--json"]).stdout).findings.find((x) => /^Tests import vitest, which isn't installed/.test(x.title));
+  assert.ok(f, "no runner finding");
+  assert.match(f.url ?? "", /fix\/nextjs\/test-runner-not-installed\?ref=cli/);
 });

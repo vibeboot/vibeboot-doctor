@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, parseVer, nodeRangeMax, nodeVersionFileMax, belowNextNode, NEXT_NODE_ERROR, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.26";
+const VERSION = "0.1.27";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -652,6 +652,7 @@ function projectMode(dir: string, json: boolean) {
         detail: `${r} isn't in package.json, and tsconfig.json type checks ${hits.length === 1 ? "this file" : "these files"}, so ${isNext ? "next build" : "tsc"} stops with: Cannot find module '${r}' or its corresponding type declarations${isNext ? ", then Failed to type check (checked on next 16.4.5 with tests copied into a fresh app)" : ""}. ${r === "vitest" ? "npm test has nothing to run either." : ""}`.trim(),
         fix: [install, ...(r === "vitest" ? ["Add a vitest.config.mts that maps @/ to src/ (resolve.alias) if the tests import @/ paths, and \"test\": \"vitest run\" to scripts"] : []), "Or, if you don't want these tests, delete them or add their folder to exclude in tsconfig.json"],
         file: hits[0].file,
+        url: ref("/fix/nextjs/test-runner-not-installed"),
       });
     }
   }

@@ -327,6 +327,39 @@ git clone . /tmp/check && cd /tmp/check && npm ci && npm run build` },
     prompt: `next build fails with "ReferenceError: window is not defined" (or document, localStorage, navigator) while prerendering a page. Use the file and line from the error. If window, document, localStorage or navigator is read during render or in useState's initial value, move that read into a useEffect and keep a safe default in state. If it's read in an event handler, leave it there. If a package touches window when it's imported, load it with next/dynamic and ssr: false from a small "use client" wrapper file (not from page.tsx or layout.tsx), or import it inside the effect. Don't add typeof window checks in render and don't mark the page force-dynamic to hide it. Run next build again and list every file you changed.`
   },
   {
+    id: "test-runner-not-installed",
+    agent: true,
+    quick: "install the test runner the tests import (vitest@4, Jest or Playwright) and commit package.json and the lockfile",
+    name: "Cannot find module 'vitest' or its corresponding type declarations",
+    where: "build error",
+    looksLike: "  Running TypeScript ...\ntests/billing-portal.test.ts(4,75): error TS2307: Cannot find module 'vitest' or its corresponding type declarations.\nvitest.config.mts(4,30): error TS2307: Cannot find module 'vitest/config' or its corresponding type declarations.\nFailed to type check.\n\nJest and Playwright tests fail the same way:\n__tests__/x.test.ts(1,38): error TS2307: Cannot find module '@jest/globals' or its corresponding type declarations.\ne2e/home.spec.ts(1,30): error TS2307: Cannot find module '@playwright/test' or its corresponding type declarations.",
+    match: ["cannot find module 'vitest'", 'cannot find module "vitest"', "cannot find module `vitest`", "can't resolve 'vitest'", "cannot find package 'vitest'", "cannot find module 'vitest/config'", "cannot find module '@jest/globals'", "cannot find module '@playwright/test'", "vitest: not found", "vitest: command not found", "jest: not found", "jest: command not found", "playwright: not found", "playwright: command not found"],
+    means: `Your tests, or the Vitest config, import a test runner that isn't in node_modules. next build type checks every TypeScript file that tsconfig.json includes, and the default tsconfig.json from create-next-app includes **/*.ts, **/*.tsx and **/*.mts, so test files are checked too and the build stops at "Running TypeScript" with Failed to type check. next dev and your app code are fine, which is why this often shows up first in CI or on Vercel. It happens when an agent writes tests but never installs the runner, when the runner is installed but package.json or the lockfile wasn't committed, or when node_modules is out of date after a pull.`,
+    causes: ["An agent added Vitest, Jest or Playwright tests, or copied them from a starter or kit, without installing the test runner", "The runner is in package.json but package.json or package-lock.json wasn't committed, so npm ci on the build server never installs it", "You pulled changes that added tests and didn't run npm install or npm ci", 'npm install --save-dev vitest was tried and stopped with ERESOLVE: Vitest 5.1.2 wants @types/node 22 or newer, and create-next-app 16.5.1 still adds "@types/node": "^20"'],
+    fix: ["Run npm install (or npm ci) first. If the runner is already in package.json, that alone fixes it", "If it isn't listed, install it as a dev dependency. For Vitest use vitest@4: npm install --save-dev vitest@4. Vitest 5 wants @types/node 22 or newer, so on a project with @types/node ^20 a plain npm install --save-dev vitest stops with ERESOLVE. For Jest use npm install --save-dev jest @types/jest (plus ts-jest or next/jest if your config needs it). For Playwright use npm install --save-dev @playwright/test", 'Check the test script: Vitest needs "test": "vitest run" in package.json, and a vitest.config.mts that maps @/ to src/ if the tests import @/ paths', "Run git status and commit package.json and package-lock.json together, or the build server still won't have the runner", `If you don't want these tests, delete them, or add their folder and the Vitest config to "exclude" in tsconfig.json so next build stops type checking them`, "Run npx tsc --noEmit and npm run build before you push"],
+    code: { file: "terminal", body: `# 1. Maybe it's only missing locally or on the server
+npm install
+
+# 2. Not listed? Install the runner the tests import
+npm install --save-dev vitest@4        # Vitest tests
+npm install --save-dev jest @types/jest # Jest tests
+npm install --save-dev @playwright/test # Playwright tests
+
+# 3. Vitest: script and @/ alias
+npm pkg set scripts.test="vitest run"
+# vitest.config.mts
+# import { defineConfig } from "vitest/config";
+# import { fileURLToPath } from "node:url";
+# export default defineConfig({
+#   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+# });
+
+# 4. Commit both files, then build like the server does
+git add package.json package-lock.json
+npx tsc --noEmit && npm run build` },
+    prompt: `next build fails with TS2307 Cannot find module 'vitest' (or 'vitest/config', '@jest/globals', '@playwright/test') or its corresponding type declarations. Find which test runner the failing files import. Run npm install first in case it is listed in package.json but missing from node_modules. If it isn't listed, install it as a dev dependency: vitest@4 for Vitest (not vitest@latest, because Vitest 5 needs @types/node 22 or newer and this project may have ^20), jest and @types/jest for Jest, @playwright/test for Playwright. For Vitest, make sure package.json has "test": "vitest run" and that vitest.config.mts maps @/ to src/ if tests import @/ paths. Don't delete the tests, don't add them to tsconfig exclude and don't add skipLibCheck to hide the error unless I ask. Then run npx tsc --noEmit, npm run build and the tests, and list every file you changed, including package.json and package-lock.json.`
+  },
+  {
     id: "middleware-to-proxy",
     agent: true,
     quick: "rename middleware.ts to proxy.ts",
@@ -417,6 +450,15 @@ function missingPackage(raw) {
   }
   return null;
 }
+function missingTestRunner(raw) {
+  const runners = /* @__PURE__ */ new Set(["vitest", "@jest/globals", "jest", "@playwright/test", "playwright"]);
+  const re = /(?:can't resolve|cannot find module|cannot find package)\s+['"`]([^'"`\s]+)['"`]/gi;
+  for (const m of raw.matchAll(re)) {
+    const spec = m[1].toLowerCase();
+    if (runners.has(spec) || spec === "vitest/config") return true;
+  }
+  return /\b(?:vitest|jest|playwright): (?:command )?not found\b/i.test(raw);
+}
 function scoreError(e, raw) {
   const q = raw.toLowerCase();
   if (!q.trim()) return 0;
@@ -424,7 +466,8 @@ function scoreError(e, raw) {
   e.match.forEach((m, i) => {
     if (q.includes(m)) s += (i === 0 ? 10 : 4) + Math.min(m.length, 30) / 10;
   });
-  if (e.id === "module-not-found-package" && missingPackage(raw)) s += 14;
+  if (e.id === "module-not-found-package" && missingPackage(raw) && !missingTestRunner(raw)) s += 14;
+  if (e.id === "test-runner-not-installed" && missingTestRunner(raw)) s += 14;
   return s;
 }
 
@@ -1603,13 +1646,14 @@ var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
 var DEC5 = { on: "December 5, 2026", iso: "2026-12-05" };
 var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
 var DEC7 = { on: "December 7, 2026", iso: "2026-12-07" };
+var DEC11 = { on: "December 11, 2026", iso: "2026-12-11" };
 var DEC8 = { on: "December 8, 2026", iso: "2026-12-08" };
 var VERIFIED_ON = {
   // Re-checked on Next.js 16.4.5 on 2026-11-09 (scratch app next build/next start, same results as 16.4.3).
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7 },
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7, "test-runner-not-installed": DEC11 },
   prisma: { p2022: DEC8 }
 };
 
@@ -1954,7 +1998,7 @@ function checkMiddleware(text) {
 }
 
 // src/cli.ts
-var VERSION = "0.1.26";
+var VERSION = "0.1.27";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2637,7 +2681,8 @@ function projectMode(dir, json) {
         title: `Tests import ${r}, which isn't installed: ${where(at)}`,
         detail: `${r} isn't in package.json, and tsconfig.json type checks ${hits.length === 1 ? "this file" : "these files"}, so ${isNext ? "next build" : "tsc"} stops with: Cannot find module '${r}' or its corresponding type declarations${isNext ? ", then Failed to type check (checked on next 16.4.5 with tests copied into a fresh app)" : ""}. ${r === "vitest" ? "npm test has nothing to run either." : ""}`.trim(),
         fix: [install, ...r === "vitest" ? ['Add a vitest.config.mts that maps @/ to src/ (resolve.alias) if the tests import @/ paths, and "test": "vitest run" to scripts'] : [], "Or, if you don't want these tests, delete them or add their folder to exclude in tsconfig.json"],
-        file: hits[0].file
+        file: hits[0].file,
+        url: ref("/fix/nextjs/test-runner-not-installed")
       });
     }
   }
