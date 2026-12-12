@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
-// src/cli.ts
+// ../vibeboot-doctor/src/cli.ts
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 
-// ../vibeboot-site/src/lib/nextjs-errors.ts
+// src/lib/nextjs-errors.ts
 var CHECKED_ON = "November 9, 2026";
 var CHECKED_ISO = "2026-11-09";
 var VERSIONS = "Next.js 16.4.5 \xB7 React 19.3";
@@ -471,7 +471,7 @@ function scoreError(e, raw) {
   return s;
 }
 
-// ../vibeboot-site/src/lib/authjs-errors.ts
+// src/lib/authjs-errors.ts
 var CHECKED_ON2 = "October 27, 2026";
 var CHECKED_ISO2 = "2026-10-27";
 var VERSIONS2 = "next-auth 5.0.0-beta.32 \xB7 @auth/core 0.41.3 \xB7 Next.js 16.4.5";
@@ -685,7 +685,7 @@ function scoreError2(e, raw) {
   return s;
 }
 
-// ../vibeboot-site/src/lib/prisma-errors.ts
+// src/lib/prisma-errors.ts
 var CHECKED_ON3 = "October 25, 2026";
 var CHECKED_ISO3 = "2026-10-25";
 var VERSIONS3 = "Prisma ORM 6.19 \xB7 Next.js 16";
@@ -964,6 +964,69 @@ var PRISMA_ERRORS = [
     fix: ["Run prisma generate during the build on the target machine, not locally", "Don't commit node_modules or the generated client", "If you must generate elsewhere, add the target to binaryTargets in the generator block"],
     snippet: { file: "prisma/schema.prisma", body: 'generator client {\n  provider      = "prisma-client-js"\n  binaryTargets = ["native", "rhel-openssl-3.0.x"]\n}' },
     prompt: "Prisma can't find the query engine for the deployment runtime. Check whether the generated client or node_modules is committed, make sure prisma generate runs in the build on the server, and only if needed add the runtime from the error to binaryTargets."
+  },
+  {
+    // Dec 11, 2026: reproduced in /workspace/ceo1211e/p8 and p8b. npm's latest tag for prisma is 8.0.0-rc.43 while @prisma/client latest
+    // is 7.10.1 (its peer range for prisma is "*", so npm installs the pair without complaint). With the Prisma 8 CLI, prisma generate,
+    // db push and migrate dev all stop with [CLI.V7_COMMAND] "... is a Prisma 7 command and is not available in Prisma 8".
+    // npm install --save-dev --save-exact prisma@7.10.1 fixed it: generate, db push and queries with @prisma/client 7.10.1 worked.
+    // The error's own suggestion (npm install --save-dev @prisma/prisma7@7, then prisma7 generate) failed with a Prisma 7 style
+    // prisma.config.ts: "Failed to load config file ... TypeError: (0 , _config2.env) is not a function", because prisma/config
+    // still resolves to the Prisma 8 package.
+    id: "prisma-8-v7-command",
+    agent: true,
+    quick: "pin prisma to the same version as @prisma/client",
+    name: "`prisma generate` is a Prisma 7 command and is not available in Prisma 8",
+    where: "deploy error",
+    looksLike: "\u2718 [CLI.V7_COMMAND] `prisma generate` is a Prisma 7 command and is not available in Prisma 8\n  why: Prisma 8 has no client generation step. `contract emit` reads your schema and writes contract.json and contract.d.ts ...\n\u2192 Use the replacement: prisma contract emit",
+    match: ["is a prisma 7 command and is not available in prisma 8", "cli.v7_command", "not available in prisma 8", "prisma contract emit", "prisma7 generate", "_config2.env) is not a function"],
+    means: "The prisma CLI in node_modules is a Prisma 8 release candidate, but your app still uses the Prisma 7 (or 6) client. As of December 11, 2026, npm's latest tag for prisma is 8.0.0-rc.43 while @prisma/client is still 7.10.1. Prisma 8 removed prisma generate, prisma db push and prisma migrate dev, so the same message shows up for all three.",
+    causes: [
+      "The agent ran npm install --save-dev prisma (or prisma@latest), which now installs 8.0.0-rc.43",
+      'package.json lists prisma as "latest" or "*", so a fresh install on Vercel or CI picks up 8',
+      "prisma isn't in devDependencies at all, so npx prisma downloads the newest CLI",
+      "@prisma/client accepts any prisma version as a peer, so npm installs the mismatched pair without a warning"
+    ],
+    fix: [
+      "Pin the CLI to the exact version of your client: npm install --save-dev --save-exact prisma@7.10.1 (use the version npm ls @prisma/client prints, for example 6.19.3 on a Prisma 6 app)",
+      "Check with npx prisma --version: prisma and @prisma/client must show the same number",
+      "Commit package.json and package-lock.json so Vercel and CI install the same CLI you tested",
+      "Skip the prisma contract emit hint unless you are moving the whole app to Prisma 8: there is no generated client in 8, so your PrismaClient code changes too",
+      "The error also suggests @prisma/prisma7 and prisma7 generate. In our test that failed with (0 , _config2.env) is not a function, because prisma.config.ts still imports prisma/config from Prisma 8. Pinning prisma avoids it"
+    ],
+    snippet: { file: "package.json", body: '"dependencies": {\n  "@prisma/client": "7.10.1"\n},\n"devDependencies": {\n  "prisma": "7.10.1"\n}' },
+    prompt: "prisma generate fails with: is a Prisma 7 command and is not available in Prisma 8. Run npm ls prisma @prisma/client and npx prisma --version. If the CLI is 8.x and @prisma/client is 7.x or 6.x, pin prisma in devDependencies to exactly the @prisma/client version with npm install --save-dev --save-exact, commit package-lock.json and rerun prisma generate. Don't move the project to Prisma 8, don't run prisma contract emit and don't change the schema unless I ask."
+  },
+  {
+    // Dec 11, 2026: reproduced on prisma / @prisma/client 7.10.1 + SQLite in /workspace/ceo1211e/p7. A Prisma 6 schema
+    // (url = env("DATABASE_URL") in the datasource block) stops prisma generate with P1012. Moving the URL to prisma.config.ts without
+    // dotenv: "PrismaConfigEnvError: Cannot resolve environment variable: DATABASE_URL". With import "dotenv/config": generate and
+    // db push work, then new PrismaClient() throws "PrismaClient was instantiated without any options. A driver adapter is required".
+    // @prisma/adapter-better-sqlite3 7.10.1 + new PrismaClient({ adapter }) fixed it (create and count worked). prisma-client-js
+    // generator still works on 7.10.1.
+    id: "datasource-url-removed",
+    code: "P1012",
+    agent: true,
+    quick: "URL in prisma.config.ts plus a driver adapter",
+    name: "P1012: The datasource property `url` is no longer supported in schema files",
+    where: "prisma migrate",
+    looksLike: 'Error code: P1012\nerror: The datasource property `url` is no longer supported in schema files. Move connection URLs for Migrate to `prisma.config.ts` and pass either `adapter` for a direct database connection or `accelerateUrl` for Accelerate to the `PrismaClient` constructor.\n  -->  prisma/schema.prisma:7\n 7 |   url      = env("DATABASE_URL")',
+    match: ["the datasource property `url` is no longer supported", "no longer supported in schema files", "a driver adapter is required", "instantiated without any options", "cannot resolve environment variable", "prismaconfigenverror", "accelerateurl"],
+    means: "Prisma 7 moved the connection string out of schema.prisma. The CLI now reads it from prisma.config.ts, and PrismaClient connects through a driver adapter you pass in. A Prisma 6 schema stops at prisma generate with P1012, and fixing only that line leads to two more errors on the way.",
+    causes: [
+      "The agent upgraded prisma and @prisma/client to 7 but kept the Prisma 6 schema and client code",
+      "A tutorial or starter written for Prisma 6, installed with today's Prisma 7",
+      "Half the upgrade: url removed from the schema, but no prisma.config.ts, no dotenv, or PrismaClient still created without an adapter"
+    ],
+    fix: [
+      "Delete the url line from the datasource block in prisma/schema.prisma and keep provider",
+      'Add prisma.config.ts at the project root with datasource: { url: env("DATABASE_URL") }',
+      'Prisma 7 no longer loads .env for you. Install dotenv and put import "dotenv/config" first in prisma.config.ts, or the CLI stops with PrismaConfigEnvError: Cannot resolve environment variable: DATABASE_URL',
+      "Install the driver adapter for your database (@prisma/adapter-pg for Postgres, @prisma/adapter-better-sqlite3 for SQLite) and pass it: new PrismaClient({ adapter }). Without it the first query file stops with: PrismaClient was instantiated without any options. A driver adapter is required",
+      "Not ready to upgrade? Pin prisma and @prisma/client to 6.19.3 exactly and the Prisma 6 schema keeps working"
+    ],
+    snippet: { file: "prisma.config.ts", body: 'import "dotenv/config";\nimport { defineConfig, env } from "prisma/config";\n\nexport default defineConfig({\n  schema: "prisma/schema.prisma",\n  migrations: { path: "prisma/migrations" },\n  datasource: { url: env("DATABASE_URL") },\n});\n\n// src/lib/db.ts (Postgres)\n// import { PrismaPg } from "@prisma/adapter-pg";\n// const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });\n// export const db = new PrismaClient({ adapter });' },
+    prompt: `Prisma 7 stops with P1012: the datasource property url is no longer supported in schema files. Remove url from the datasource block, add prisma.config.ts with env("DATABASE_URL") and import "dotenv/config", install the driver adapter that matches the provider in schema.prisma and pass it to the one shared PrismaClient in src/lib. Make sure prisma and @prisma/client are the same exact version. Don't downgrade, don't delete migrations and don't print secret values. Show me the diff.`
   }
 ];
 function scoreError3(e, raw) {
@@ -977,7 +1040,7 @@ function scoreError3(e, raw) {
   return s;
 }
 
-// ../vibeboot-site/src/lib/stripe-webhook-errors.ts
+// src/lib/stripe-webhook-errors.ts
 var CHECKED_ON4 = "October 26, 2026";
 var CHECKED_ISO4 = "2026-10-26";
 var VERSIONS4 = "stripe-node 23.0.0 \xB7 Next.js 16.4.5 App Router";
@@ -1306,7 +1369,7 @@ function scoreError4(e, raw) {
   return s;
 }
 
-// ../vibeboot-site/src/lib/env-leaks.ts
+// src/lib/env-leaks.ts
 var PUBLIC_PREFIXES = [
   { prefix: "NEXT_PUBLIC_", fw: "Next.js" },
   { prefix: "VITE_", fw: "Vite" },
@@ -1476,7 +1539,7 @@ function analyze(text) {
   };
 }
 
-// ../vibeboot-site/src/lib/middleware-to-proxy.ts
+// src/lib/middleware-to-proxy.ts
 function convert(src) {
   const changes = [];
   let out2 = src.replace(/\r\n/g, "\n");
@@ -1558,7 +1621,7 @@ function convert(src) {
   return { output: out2, changes };
 }
 
-// ../vibeboot-site/src/lib/fixer-meta.ts
+// src/lib/fixer-meta.ts
 var ruleHref = (file) => `/tools/cursor-rules-pack#rule-${file.replace(/\.(mdc|md)$/, "")}`;
 var APP = "nextjs-app-router.mdc";
 var WF = "00-workflow.mdc";
@@ -1654,10 +1717,10 @@ var VERIFIED_ON = {
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
   nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7, "test-runner-not-installed": DEC11 },
-  prisma: { p2022: DEC8 }
+  prisma: { p2022: DEC8, "prisma-8-v7-command": DEC11, "datasource-url-removed": DEC11 }
 };
 
-// ../vibeboot-site/src/lib/doctor.ts
+// src/lib/doctor.ts
 var FIXER = {
   nextjs: { href: "/tools/nextjs-error-fixer", label: "Next.js error fixer", cta: "nextjs-error-fixer", versions: VERSIONS, on: CHECKED_ON, iso: CHECKED_ISO },
   authjs: { href: "/tools/authjs-error-fixer", label: "Auth.js error fixer", cta: "authjs-error-fixer", versions: VERSIONS2, on: CHECKED_ON2, iso: CHECKED_ISO2 },
@@ -1956,7 +2019,20 @@ function checkPackageJson(text) {
     }
     const a = deps.prisma, b = deps["@prisma/client"];
     const va = a ? parseVer(a) : null, vb = b ? parseVer(b) : null;
-    if (va && vb && (va.major !== vb.major || va.minor !== vb.minor || va.patch !== vb.patch))
+    const floating = !!a && /^(latest|next|\*|x)$/i.test(a.trim());
+    if (vb && vb.major < 8 && (va && va.major >= 8 || floating)) {
+      const pin = `${vb.major}.${vb.minor}.${vb.patch}`;
+      out2.push({
+        severity: "warn",
+        title: floating ? `prisma is "${a}" next to @prisma/client ${b}` : `prisma ${a} is Prisma 8, @prisma/client ${b} is Prisma ${vb.major}`,
+        entry: "prisma-8-v7-command",
+        detail: `${floating ? `"${a}" lets a fresh install pick the newest prisma CLI. On December 11, 2026 npm's latest tag for prisma was a Prisma 8 release candidate (8.0.0-rc.43). ` : ""}Prisma 8 has no prisma generate, prisma db push or prisma migrate dev, so they stop with CLI.V7_COMMAND ("is a Prisma 7 command and is not available in Prisma 8") while your app still uses the Prisma ${vb.major} client.`,
+        fix: [`npm install --save-dev --save-exact prisma@${pin}`, "Commit package.json and package-lock.json together, then run npx prisma generate"],
+        rule: rule("prisma", "prisma-8-v7-command"),
+        link: { href: `${FIXER.prisma.href}#prisma-8-v7-command`, label: "Full entry in the Prisma error fixer" },
+        cta: FIXER.prisma.cta
+      });
+    } else if (va && vb && (va.major !== vb.major || va.minor !== vb.minor || va.patch !== vb.patch))
       out2.push({
         severity: "warn",
         title: `prisma and @prisma/client differ (${a} vs ${b})`,
@@ -1997,8 +2073,8 @@ function checkMiddleware(text) {
   return convert(text);
 }
 
-// src/cli.ts
-var VERSION = "0.1.27";
+// ../vibeboot-doctor/src/cli.ts
+var VERSION = "0.1.28";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);

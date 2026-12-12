@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 84 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 84 known fixes/);
+test("error mode knows all 86 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 86 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -836,4 +836,38 @@ test("the runner WARN links to the test runner fix page", () => {
   const f = JSON.parse(run([dir, "--json"]).stdout).findings.find((x) => /^Tests import vitest, which isn't installed/.test(x.title));
   assert.ok(f, "no runner finding");
   assert.match(f.url ?? "", /fix\/nextjs\/test-runner-not-installed\?ref=cli/);
+});
+
+// Dec 12, 2026: sync with the site's Dec 11 evening Prisma 7/8 fix pages (86 fixes). 0.1.27 sent the Prisma 8 CLI error to
+// "did not initialize yet", whose fix is to run prisma generate, the command that fails.
+test("Prisma 8 CLI and Prisma 7 P1012 errors route to their fix pages", () => {
+  const cases = [
+    ["✘ [CLI.V7_COMMAND] `prisma generate` is a Prisma 7 command and is not available in Prisma 8", "prisma-8-v7-command"],
+    ["`prisma db push` is a Prisma 7 command and is not available in Prisma 8", "prisma-8-v7-command"],
+    ["Error code: P1012\nerror: The datasource property `url` is no longer supported in schema files. Move connection URLs for Migrate to `prisma.config.ts`", "datasource-url-removed"],
+  ];
+  for (const [t, id] of cases) {
+    const m = JSON.parse(run(["--json", t]).stdout).matches[0];
+    assert.equal(m?.id, id, t);
+  }
+  assert.match(run(["no such error text here zzz"]).stdout, /No match among 86 known/);
+});
+
+test("prisma 8 release candidate next to @prisma/client 7 warns and links the fix page with the exact pin", () => {
+  const pkg = (prisma) => JSON.stringify({ scripts: { build: "prisma generate && next build" }, dependencies: { next: "16.5.0", "@prisma/client": "^7.10.1" }, devDependencies: { prisma } });
+  for (const spec of ["^8.0.0-rc.43", "latest", "*"]) {
+    const dir = project({ "package.json": pkg(spec) });
+    const fs2 = JSON.parse(run([dir, "--json"]).stdout).findings;
+    const f = fs2.find((x) => /prisma/.test(x.title) && x.severity === "warn");
+    assert.ok(f, spec + " no warn: " + JSON.stringify(fs2.map((x) => x.title)));
+    assert.match(f.url ?? "", /fix\/prisma\/prisma-8-v7-command\?ref=cli/, spec);
+    assert.ok((f.fix ?? []).includes("npm install --save-dev --save-exact prisma@7.10.1"), spec + " " + JSON.stringify(f.fix));
+    assert.equal(fs2.filter((x) => /prisma and @prisma\/client differ/.test(x.title)).length, 0, spec);
+  }
+  // Same version on both: no warning. A plain minor mismatch still gets the generic warning, not the Prisma 8 one.
+  const same = project({ "package.json": pkg("7.10.1") });
+  assert.equal(JSON.parse(run([same, "--json"]).stdout).findings.filter((x) => /prisma/i.test(x.title) && x.severity === "warn").length, 0);
+  const minor = project({ "package.json": pkg("7.9.0") });
+  const g = JSON.parse(run([minor, "--json"]).stdout).findings.filter((x) => x.severity === "warn" && /prisma/.test(x.title));
+  assert.deepEqual(g.map((x) => x.title), ["prisma and @prisma/client differ (7.9.0 vs ^7.10.1)"]);
 });
