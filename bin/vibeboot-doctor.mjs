@@ -360,6 +360,44 @@ npx tsc --noEmit && npm run build` },
     prompt: `next build fails with TS2307 Cannot find module 'vitest' (or 'vitest/config', '@jest/globals', '@playwright/test') or its corresponding type declarations. Find which test runner the failing files import. Run npm install first in case it is listed in package.json but missing from node_modules. If it isn't listed, install it as a dev dependency: vitest@4 for Vitest (not vitest@latest, because Vitest 5 needs @types/node 22 or newer and this project may have ^20), jest and @types/jest for Jest, @playwright/test for Playwright. For Vitest, make sure package.json has "test": "vitest run" and that vitest.config.mts maps @/ to src/ if tests import @/ paths. Don't delete the tests, don't add them to tsconfig exclude and don't add skipLibCheck to hide the error unless I ask. Then run npx tsc --noEmit, npm run build and the tests, and list every file you changed, including package.json and package-lock.json.`
   },
   {
+    id: "typescript-7-baseurl-removed",
+    agent: true,
+    quick: 'delete baseUrl, start every paths target with ./ and map "*" if you import bare paths',
+    name: "Option 'baseUrl' has been removed (TypeScript 7)",
+    where: "build error",
+    looksLike: `  Running TypeScript ...
+tsconfig.json(30,5): error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.
+  Use '"paths": {"*": ["./*"]}' instead.
+Failed to type check.
+
+On TypeScript 6 the same line is a deprecation error:
+error TS5101: Option 'baseUrl' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '"ignoreDeprecations": "6.0"' to silence this error.
+
+Also removed in 7.0:
+error TS5090: Non-relative paths are not allowed. Did you forget a leading './'?
+error TS5108: Option 'moduleResolution=node10' has been removed. Please remove it from your configuration.`,
+    match: ["option 'baseurl' has been removed", "ts5102", "option 'baseurl' is deprecated", "ts5101", "will stop functioning in typescript 7.0", "non-relative paths are not allowed", "ts5090", "option 'moduleresolution=node10' has been removed", "ts5108", "ts5107", '"ignoredeprecations": "6.0"', "baseurl", "has been removed. please remove it from your configuration"],
+    means: `TypeScript 7.0 has been npm's latest typescript since July 8, 2026, and it removed the baseUrl option. next build type checks with whatever typescript is installed, so a tsconfig.json that still has "baseUrl": "." stops the build at Running TypeScript with Failed to type check, even though the code compiled fine a second earlier. TypeScript 6 already flags the same line as TS5101 unless you add ignoreDeprecations, and TypeScript 7 ignores that escape hatch. Two more 7.0 rules show up in the same tsconfig: every paths target has to start with ./ (TS5090), and moduleResolution node (node10) is gone (TS5108). baseUrl also did a second job: it let you import "components/Header" without @/ or ../. Delete it alone and those imports break with Can't resolve 'components/Header' (and TS2307 in tsc).`,
+    causes: ['You or an agent ran npm install --save-dev typescript@latest, or package.json says "latest" or "*", so TypeScript jumped from 5 to 7. "typescript": "^5" from create-next-app never jumps to 7 on its own', 'A tsconfig.json from an older create-next-app, a template or a tutorial still has "baseUrl": "." next to paths', 'paths entries written without ./, like "@/*": ["src/*"], which only worked because baseUrl was set', '"moduleResolution": "node" from an old project. Next.js 16 uses "bundler"', 'Code that imports bare folder paths like "components/Header" or "lib/db", which only resolved through baseUrl'],
+    fix: ['Delete "baseUrl" from compilerOptions in tsconfig.json', `Start every paths target with ./ so it is relative to tsconfig.json: "@/*": ["./src/*"] (or ["./*"] if you don't use a src folder)`, 'If any file imports bare paths like "components/Header", add "*": ["./src/*"] to paths, the line the error suggests. In our test tsc 7 and next build (Turbopack) both resolved those imports again', 'Change "moduleResolution": "node" to "bundler", the Next.js 16 default', `Don't add "ignoreDeprecations": "6.0". It only quiets TypeScript 6, and TypeScript 7 still stops with TS5102`, "Need a green build before you migrate? Pin the old compiler: npm install --save-dev --save-exact typescript@5.9.3. Then fix tsconfig.json and upgrade on purpose", "Run npx tsc --noEmit and npm run build before you push"],
+    code: { file: "tsconfig.json", body: '{\n  "compilerOptions": {\n    // "baseUrl": ".",            <- delete (removed in TypeScript 7)\n    "moduleResolution": "bundler", // not "node"\n    "paths": {\n      "@/*": ["./src/*"],          // targets must start with ./\n      "*": ["./src/*"]            // only if you import "components/Header" style paths\n    }\n  }\n}\n\n# then\nnpx tsc --noEmit && npm run build' },
+    prompt: `next build (or npx tsc) fails with TS5102 Option 'baseUrl' has been removed (TypeScript 7), or TS5101 Option 'baseUrl' is deprecated (TypeScript 6). Run npx tsc -v to see the version. In tsconfig.json, delete baseUrl, make every paths target start with ./ (for example "@/*": ["./src/*"]), and change moduleResolution node or node10 to bundler. Search the code for imports that relied on baseUrl (bare paths like "components/x" or "lib/x" that are not packages); if there are any, add "*": ["./src/*"] to paths instead of rewriting them. Don't add ignoreDeprecations and don't downgrade TypeScript unless I ask. Run npx tsc --noEmit and npm run build, and list every file you changed.`
+  },
+  {
+    id: "typescript-eslint-ts7",
+    agent: true,
+    quick: "go back to typescript@6, or alias typescript to @typescript/typescript6 and keep 7 for tsc",
+    name: "typescript-eslint does not support TS 7.0",
+    where: "lint error",
+    looksLike: "typescript-eslint does not support TS 7.0.\nPlease see https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6.0 to run typescript-eslint using the TS 6 API.\n\nOops! Something went wrong! :(\n\nESLint: 9.39.5\n\nError: typescript-eslint does not support TS 7.0.\n    at Object.<anonymous> (node_modules/eslint-config-next/node_modules/typescript-eslint/dist/index.js:52:11)",
+    match: ["typescript-eslint does not support ts 7", "does not support ts 7.0", "run typescript-eslint using the ts 6 api", "running-side-by-side-with-typescript-6.0", "@typescript/typescript6", "typescript-eslint"],
+    means: "TypeScript 7.0 (npm's latest typescript since July 8, 2026) is the new native compiler and ships without the JavaScript API that tools import. Its API comes back in 7.1. eslint-config-next 16.4.5 pulls in typescript-eslint 8.75.0, whose peer range is typescript below 6.1, and it checks the installed version on load and throws for 7 or newer. So ESLint crashes before it lints a single file. npm doesn't stop the upgrade: npm install --save-dev typescript@latest only prints npm warn ERESOLVE overriding peer dependency and finishes. tsc 7 and next build still pass, because Next.js 16 no longer runs ESLint during the build, which is why this usually shows up first in CI or your editor.",
+    causes: ["npm install --save-dev typescript@latest, or an agent bumping typescript to 7 while fixing something else", '"typescript": "latest" or "*" in package.json, so a fresh npm install picked up 7.0.2', "Ignoring the npm warn ERESOLVE overriding peer dependency lines during the install"],
+    fix: ["Go back to TypeScript 6: npm install --save-dev typescript@6", "That is the fastest fix. In our test ESLint, tsc and next build all passed again on 6.0.3", 'Want TypeScript 7 for type checks? Keep both, the way the TypeScript team suggests: "typescript": "npm:@typescript/typescript6@^6.0.2" (ESLint gets the 6.0 API) and "@typescript/native": "npm:typescript@^7.0.2" (npx tsc runs 7.0.2). Then run npm install', "With only the typescript6 alias, the TypeScript 6 compiler command is tsc6", "Don't remove typescript-eslint from eslint.config.mjs to get past it. You lose the TypeScript rules eslint-config-next turns on", "Don't paper over it with --force or --legacy-peer-deps. The crash is at runtime, not at install", "Commit package.json and package-lock.json, then run npm run lint, npx tsc --noEmit and npm run build"],
+    code: { file: "package.json", body: '// Option 1: stay on TypeScript 6\n//   npm install --save-dev typescript@6\n\n// Option 2: TypeScript 7 for tsc, the 6.0 API for ESLint\n{\n  "devDependencies": {\n    "typescript": "npm:@typescript/typescript6@^6.0.2",\n    "@typescript/native": "npm:typescript@^7.0.2"\n  }\n}\n\n# then\nnpm install\nnpm run lint && npx tsc --noEmit && npm run build' },
+    prompt: `npm run lint crashes with "typescript-eslint does not support TS 7.0". Run npm ls typescript typescript-eslint to confirm TypeScript 7 is installed. Either install typescript@6 as a dev dependency, or keep TypeScript 7 for type checks with npm aliases in devDependencies: "typescript": "npm:@typescript/typescript6@^6.0.2" and "@typescript/native": "npm:typescript@^7.0.2". Don't remove typescript-eslint or eslint-config-next from the ESLint config, and don't use --force or --legacy-peer-deps. Run npm install, then npm run lint, npx tsc --noEmit and npm run build, and list every file you changed, including package.json and package-lock.json.`
+  },
+  {
     id: "middleware-to-proxy",
     agent: true,
     quick: "rename middleware.ts to proxy.ts",
@@ -677,7 +715,9 @@ function scoreError2(e, raw) {
   const q = raw.toLowerCase();
   if (!q.trim()) return 0;
   let s = 0;
+  const tsError = /\berror ts\d{4,5}\b|remove it from your configuration/i.test(raw);
   e.match.forEach((m, i) => {
+    if (m === "configuration" && tsError) return;
     if (q.includes(m)) s += (i === 0 ? 10 : 4) + Math.min(m.length, 30) / 10;
   });
   const param = /[?&]error=([a-z]+)/i.exec(raw)?.[1]?.toLowerCase();
@@ -1709,6 +1749,7 @@ var NOV30 = { on: "November 30, 2026", iso: "2026-11-30" };
 var DEC5 = { on: "December 5, 2026", iso: "2026-12-05" };
 var DEC3 = { on: "December 3, 2026", iso: "2026-12-03" };
 var DEC7 = { on: "December 7, 2026", iso: "2026-12-07" };
+var DEC12 = { on: "December 12, 2026", iso: "2026-12-12" };
 var DEC11 = { on: "December 11, 2026", iso: "2026-12-11" };
 var DEC8 = { on: "December 8, 2026", iso: "2026-12-08" };
 var VERIFIED_ON = {
@@ -1716,7 +1757,7 @@ var VERIFIED_ON = {
   // Entries not listed keep their tool's CHECKED date (docs, dashboard, CLI or OAuth-provider checks not re-run).
   stripe: { ...Object.fromEntries(["no-signatures-found", "redirect-3xx", "unauthorized-401", "not-found-404", "edge-runtime", "missing-raw-body", "timestamp-tolerance", "static-export"].map((id) => [id, NOV9])), "no-such-price": NOV21, "portal-no-configuration": DEC3 },
   authjs: { ...Object.fromEntries(["missing-secret", "untrusted-host", "v4-imports"].map((id) => [id, NOV9])), "google-redirect-uri": NOV12 },
-  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7, "test-runner-not-installed": DEC11 },
+  nextjs: { "next-public-env-undefined": NOV19, "dynamic-server-usage": NOV18, "ai-sdk-stream-timeout": NOV20, "openai-429-quota": NOV20, "module-not-found-alias": NOV23, "module-not-found-package": NOV23, "failed-to-find-server-action": NOV30, "npm-install-scripts-blocked": DEC5, "window-not-defined": DEC7, "test-runner-not-installed": DEC11, "typescript-7-baseurl-removed": DEC12, "typescript-eslint-ts7": DEC12 },
   prisma: { p2022: DEC8, "prisma-8-v7-command": DEC11, "datasource-url-removed": DEC11 }
 };
 
@@ -1966,6 +2007,20 @@ function checkPackageJson(text) {
         link: { href: `${FIXER.nextjs.href}#version-pinning`, label: "Full entry in the Next.js error fixer" },
         cta: FIXER.nextjs.cta
       });
+    const tsSpec = deps.typescript;
+    const tsv = tsSpec ? parseVer(tsSpec) : null;
+    const tsFloat = !!tsSpec && /^(latest|next|\*|x)$/i.test(tsSpec.trim());
+    if ((tsv && tsv.major >= 7 || tsFloat) && (esl || has("typescript-eslint") || has("@typescript-eslint/parser")))
+      out2.push({
+        severity: "warn",
+        title: tsFloat ? `typescript is "${tsSpec}", and ESLint uses typescript-eslint` : `typescript ${tsSpec} is TypeScript 7, and ESLint uses typescript-eslint`,
+        entry: "typescript-eslint-ts7",
+        detail: `${tsFloat ? `"${tsSpec}" installs TypeScript 7 on a fresh install (npm's latest typescript since July 8, 2026). ` : ""}TypeScript 7 ships without the compiler API, and typescript-eslint (pulled in by eslint-config-next) stops ESLint with "typescript-eslint does not support TS 7.0." before it lints a file. tsc and next build still pass, so it shows up in CI first.`,
+        fix: ["npm install --save-dev typescript@6", 'Or keep TypeScript 7 for tsc with npm aliases: "typescript": "npm:@typescript/typescript6@^6.0.2" and "@typescript/native": "npm:typescript@^7.0.2", then npm install', "Run npm run lint, npx tsc --noEmit and npm run build"],
+        rule: rule("nextjs", "typescript-eslint-ts7"),
+        link: { href: "/fix/nextjs/typescript-eslint-ts7", label: "Full fix page" },
+        cta: FIXER.nextjs.cta
+      });
   } else {
     out2.push({ severity: "info", title: "No next dependency found", detail: "The Doctor's package.json checks are written for Next.js apps. Error matching still works for any pasted error." });
   }
@@ -2074,7 +2129,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.28";
+var VERSION = "0.1.29";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2520,6 +2575,64 @@ function tsconfigCovers(tsText, rel) {
   if (files.includes(rel)) return true;
   return inc.some((p) => tsGlob(p)(rel)) && !exc.some((p) => tsGlob(p)(rel));
 }
+function tsBaseUrlProblem(tsText, spec, installed) {
+  if (tsText == null) return null;
+  let j;
+  try {
+    j = parseJsonc(tsText);
+  } catch {
+    return null;
+  }
+  const co = j && typeof j === "object" ? j.compilerOptions : void 0;
+  if (!co || typeof co !== "object" || co.baseUrl === void 0) return null;
+  const line = stripCommentsKeepStrings(tsText).match(/^[\s\S]*?"baseUrl"\s*:/)?.[0].split("\n").length ?? 1;
+  const inst = installed ? parseVer(installed)?.major ?? null : null;
+  const float = !!spec && /^(latest|next|\*|x)$/i.test(spec.trim());
+  const sv = spec ? parseVer(spec)?.major ?? null : null;
+  if (inst != null ? inst >= 7 : sv != null && sv >= 7 || float)
+    return { line, ts: 7, why: inst != null ? `typescript ${installed} is installed` : float ? `package.json asks for typescript "${spec}", which installs TypeScript 7 (npm's latest typescript since July 8, 2026)` : `package.json asks for typescript ${spec}` };
+  if ((inst != null ? inst === 6 : sv === 6) && co.ignoreDeprecations !== "6.0")
+    return { line, ts: 6, why: inst != null ? `typescript ${installed} is installed` : `package.json asks for typescript ${spec}` };
+  return null;
+}
+function stripCommentsKeepStrings(text) {
+  let out2 = "", i = 0;
+  while (i < text.length) {
+    const c2 = text[i];
+    if (c2 === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out2 += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c2 === "/" && text[i + 1] === "/") {
+      while (i < text.length && text[i] !== "\n") {
+        out2 += " ";
+        i++;
+      }
+    } else if (c2 === "/" && text[i + 1] === "*") {
+      const e = text.indexOf("*/", i + 2);
+      const end = e < 0 ? text.length : e + 2;
+      out2 += text.slice(i, end).replace(/[^\n]/g, " ");
+      i = end;
+    } else {
+      out2 += c2;
+      i++;
+    }
+  }
+  return out2;
+}
+function installedVersion(from, pkgName) {
+  for (let d = from; ; d = path.dirname(d)) {
+    const t = readIf(path.join(d, "node_modules", pkgName, "package.json"));
+    if (t) try {
+      const v = JSON.parse(t)?.version;
+      return typeof v === "string" ? v : null;
+    } catch {
+      return null;
+    }
+    if (path.dirname(d) === d) return null;
+  }
+}
 function runnerAvailable(abs, from, pkgName) {
   for (let d = from; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, "node_modules", pkgName, "package.json"))) return true;
@@ -2637,6 +2750,20 @@ function projectMode(dir, json) {
     const [ma, mi] = nodeNow.split(".").map(Number);
     if (ma < 20 || ma === 20 && mi < 9)
       findings.push({ severity: "warn", title: `This shell runs Node.js ${nodeNow}, and Next.js ${nextMajor} needs 20.9 or newer`, detail: `npm run build and npm run dev stop here before building anything. The error reads: ${NEXT_NODE_ERROR.replace("18.20.8", nodeNow)}`, fix: ["Install Node 22 or 24 (nvm install 22 && nvm use 22), then npm ci and npm run build"] });
+  }
+  {
+    let tsSpec;
+    try {
+      const j = JSON.parse(pkgText);
+      const sp = j?.devDependencies?.typescript ?? j?.dependencies?.typescript;
+      if (typeof sp === "string") tsSpec = sp;
+    } catch {
+    }
+    const bu = tsBaseUrlProblem(readIf(path.join(abs, "tsconfig.json")), tsSpec, installedVersion(abs, "typescript"));
+    if (bu?.ts === 7)
+      findings.push({ severity: "warn", title: `tsconfig.json:${bu.line} sets baseUrl, which TypeScript 7 removed`, detail: `${bu.why}, so npx tsc and next build stop with: error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration. (Failed to type check). "ignoreDeprecations" doesn't help on 7 (checked on next 16.4.5 with typescript 7.0.2).`, fix: ['Delete "baseUrl" from compilerOptions in tsconfig.json', 'Start every paths target with ./ like "@/*": ["./src/*"] (or ["./*"] without a src folder)', 'Bare imports like "components/x"? Add "*": ["./src/*"] to paths', "Then npx tsc --noEmit and npm run build"], file: "tsconfig.json", url: ref("/fix/nextjs/typescript-7-baseurl-removed") });
+    else if (bu?.ts === 6)
+      findings.push({ severity: "warn", title: `tsconfig.json:${bu.line} sets baseUrl, which TypeScript 6 rejects`, detail: `${bu.why}, so npx tsc and next build stop with: error TS5101: Option 'baseUrl' is deprecated and will stop functioning in TypeScript 7.0 (Failed to type check, checked on next 16.4.5 with typescript 6.0.3). "ignoreDeprecations": "6.0" silences it on 6 only.`, fix: ['Delete "baseUrl" and start every paths target with ./ like "@/*": ["./src/*"]', 'Or for now add "ignoreDeprecations": "6.0" to compilerOptions (stops working on TypeScript 7)', "Then npx tsc --noEmit and npm run build"], file: "tsconfig.json", url: ref("/fix/nextjs/typescript-7-baseurl-removed") });
   }
   const lockText = readIf(path.join(abs, "package-lock.json"));
   if (lockText != null && !("error" in pkg)) {
@@ -2853,5 +2980,6 @@ export {
   nextConfigEnvKeys,
   parseJsonc,
   stripComments,
+  tsBaseUrlProblem,
   tsconfigCovers
 };

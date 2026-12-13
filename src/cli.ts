@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, parseVer, nodeRangeMax, nodeVersionFileMax, belowNextNode, NEXT_NODE_ERROR, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.28";
+const VERSION = "0.1.29";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -438,6 +438,45 @@ export function tsconfigCovers(tsText: string | null, rel: string): boolean | nu
   if (files.includes(rel)) return true;
   return inc.some((p) => tsGlob(p)(rel)) && !exc.some((p) => tsGlob(p)(rel));
 }
+/** tsconfig.json baseUrl vs the TypeScript that will run (Dec 13, 2026). Reproduced on next 16.4.5: with "baseUrl" in tsconfig.json,
+ * typescript 7.0.2 stops tsc and next build with TS5102 (ignoreDeprecations doesn't help), 6.0.3 stops them with TS5101 unless
+ * "ignoreDeprecations": "6.0" is set, 5.9.3 passes. `installed` is node_modules/typescript's version, `spec` the package.json range. */
+export function tsBaseUrlProblem(tsText: string | null, spec: string | undefined, installed: string | null): { line: number; ts: 6 | 7; why: string } | null {
+  if (tsText == null) return null;
+  let j: { compilerOptions?: { baseUrl?: unknown; ignoreDeprecations?: unknown } };
+  try { j = parseJsonc(tsText) as typeof j; } catch { return null; }
+  const co = j && typeof j === "object" ? j.compilerOptions : undefined;
+  if (!co || typeof co !== "object" || co.baseUrl === undefined) return null;
+  const line = (stripCommentsKeepStrings(tsText).match(/^[\s\S]*?"baseUrl"\s*:/)?.[0].split("\n").length) ?? 1;
+  const inst = installed ? parseVer(installed)?.major ?? null : null;
+  const float = !!spec && /^(latest|next|\*|x)$/i.test(spec.trim());
+  const sv = spec ? parseVer(spec)?.major ?? null : null;
+  // The installed version is what runs; without node_modules, the package.json range is what the next install gets.
+  if (inst != null ? inst >= 7 : (sv != null && sv >= 7) || float)
+    return { line, ts: 7, why: inst != null ? `typescript ${installed} is installed` : float ? `package.json asks for typescript "${spec}", which installs TypeScript 7 (npm's latest typescript since July 8, 2026)` : `package.json asks for typescript ${spec}` };
+  if ((inst != null ? inst === 6 : sv === 6) && co.ignoreDeprecations !== "6.0")
+    return { line, ts: 6, why: inst != null ? `typescript ${installed} is installed` : `package.json asks for typescript ${spec}` };
+  return null;
+}
+/** Same text with comments blanked out (strings kept), so line numbers stay right. */
+function stripCommentsKeepStrings(text: string): string {
+  let out = "", i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') { let j = i + 1; while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1; out += text.slice(i, j + 1); i = j + 1; }
+    else if (c === "/" && text[i + 1] === "/") { while (i < text.length && text[i] !== "\n") { out += " "; i++; } }
+    else if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); const end = e < 0 ? text.length : e + 2; out += text.slice(i, end).replace(/[^\n]/g, " "); i = end; }
+    else { out += c; i++; }
+  }
+  return out;
+}
+function installedVersion(from: string, pkgName: string): string | null {
+  for (let d = from; ; d = path.dirname(d)) {
+    const t = readIf(path.join(d, "node_modules", pkgName, "package.json"));
+    if (t) try { const v = JSON.parse(t)?.version; return typeof v === "string" ? v : null; } catch { return null; }
+    if (path.dirname(d) === d) return null;
+  }
+}
 /** Installed (node_modules, any folder up from `from`, so monorepo hoisting counts) or declared by a package.json between `from` and the project root (a nested test project with its own package.json). */
 function runnerAvailable(abs: string, from: string, pkgName: string) {
   for (let d = from; ; d = path.dirname(d)) {
@@ -536,6 +575,17 @@ function projectMode(dir: string, json: boolean) {
     const [ma, mi] = nodeNow.split(".").map(Number);
     if (ma < 20 || (ma === 20 && mi < 9))
       findings.push({ severity: "warn", title: `This shell runs Node.js ${nodeNow}, and Next.js ${nextMajor} needs 20.9 or newer`, detail: `npm run build and npm run dev stop here before building anything. The error reads: ${NEXT_NODE_ERROR.replace("18.20.8", nodeNow)}`, fix: ["Install Node 22 or 24 (nvm install 22 && nvm use 22), then npm ci and npm run build"] });
+  }
+
+  // tsconfig.json baseUrl with TypeScript 7 (TS5102) or 6 (TS5101): tsc and next build stop (Dec 13, 2026, see tsBaseUrlProblem).
+  {
+    let tsSpec: string | undefined;
+    try { const j = JSON.parse(pkgText); const sp = j?.devDependencies?.typescript ?? j?.dependencies?.typescript; if (typeof sp === "string") tsSpec = sp; } catch { /* reported above */ }
+    const bu = tsBaseUrlProblem(readIf(path.join(abs, "tsconfig.json")), tsSpec, installedVersion(abs, "typescript"));
+    if (bu?.ts === 7)
+      findings.push({ severity: "warn", title: `tsconfig.json:${bu.line} sets baseUrl, which TypeScript 7 removed`, detail: `${bu.why}, so npx tsc and next build stop with: error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration. (Failed to type check). "ignoreDeprecations" doesn't help on 7 (checked on next 16.4.5 with typescript 7.0.2).`, fix: ['Delete "baseUrl" from compilerOptions in tsconfig.json', 'Start every paths target with ./ like "@/*": ["./src/*"] (or ["./*"] without a src folder)', 'Bare imports like "components/x"? Add "*": ["./src/*"] to paths', "Then npx tsc --noEmit and npm run build"], file: "tsconfig.json", url: ref("/fix/nextjs/typescript-7-baseurl-removed") });
+    else if (bu?.ts === 6)
+      findings.push({ severity: "warn", title: `tsconfig.json:${bu.line} sets baseUrl, which TypeScript 6 rejects`, detail: `${bu.why}, so npx tsc and next build stop with: error TS5101: Option 'baseUrl' is deprecated and will stop functioning in TypeScript 7.0 (Failed to type check, checked on next 16.4.5 with typescript 6.0.3). "ignoreDeprecations": "6.0" silences it on 6 only.`, fix: ['Delete "baseUrl" and start every paths target with ./ like "@/*": ["./src/*"]', 'Or for now add "ignoreDeprecations": "6.0" to compilerOptions (stops working on TypeScript 7)', "Then npx tsc --noEmit and npm run build"], file: "tsconfig.json", url: ref("/fix/nextjs/typescript-7-baseurl-removed") });
   }
 
   // Dependency install scripts npm 12 will skip (allowScripts). Only with a package-lock.json, the file npm itself reads.

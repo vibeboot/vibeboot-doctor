@@ -160,8 +160,8 @@ test("a committed personal Claude Code file is a WARN with the git rm --cached f
   assert.doesNotMatch(r.stdout, /LEAK/);
 });
 
-test("error mode knows all 86 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
-  assert.match(run(["--help"]).stdout, /against 86 known fixes/);
+test("error mode knows all 88 fixes, incl. Dynamic server usage and NEXT_PUBLIC_ undefined", () => {
+  assert.match(run(["--help"]).stdout, /against 88 known fixes/);
   const d = run(["Error: Dynamic server usage: Route /account couldn't be rendered statically because it used `cookies`."]);
   assert.equal(d.status, 0, d.stdout);
   assert.match(d.stdout, /fix\/nextjs\/dynamic-server-usage/);
@@ -850,7 +850,7 @@ test("Prisma 8 CLI and Prisma 7 P1012 errors route to their fix pages", () => {
     const m = JSON.parse(run(["--json", t]).stdout).matches[0];
     assert.equal(m?.id, id, t);
   }
-  assert.match(run(["no such error text here zzz"]).stdout, /No match among 86 known/);
+  assert.match(run(["no such error text here zzz"]).stdout, /No match among 88 known/);
 });
 
 test("prisma 8 release candidate next to @prisma/client 7 warns and links the fix page with the exact pin", () => {
@@ -870,4 +870,69 @@ test("prisma 8 release candidate next to @prisma/client 7 warns and links the fi
   const minor = project({ "package.json": pkg("7.9.0") });
   const g = JSON.parse(run([minor, "--json"]).stdout).findings.filter((x) => x.severity === "warn" && /prisma/.test(x.title));
   assert.deepEqual(g.map((x) => x.title), ["prisma and @prisma/client differ (7.9.0 vs ^7.10.1)"]);
+});
+
+// Dec 13, 2026: sync with the site's Dec 12 TypeScript 7 fix pages (88 fixes). 0.1.28 sent TS5102 (baseUrl removed) and TS5108 to
+// Auth.js error=Configuration (the word "configuration") and had no match for TS5101, TS5090 or the typescript-eslint crash.
+test("TypeScript 7 tsconfig and typescript-eslint errors route to their fix pages, never to Auth.js Configuration", () => {
+  const ts7 = "typescript-7-baseurl-removed";
+  const cases = [
+    ["tsconfig.json(30,5): error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.\n  Use '\"paths\": {\"*\": [\"./*\"]}' instead.\nFailed to type check.", ts7],
+    ["error TS5101: Option 'baseUrl' is deprecated and will stop functioning in TypeScript 7.0. Specify compilerOption '\"ignoreDeprecations\": \"6.0\"' to silence this error.", ts7],
+    ["tsconfig.json(27,9): error TS5090: Non-relative paths are not allowed. Did you forget a leading './'?", ts7],
+    ["tsconfig.json(15,25): error TS5108: Option 'moduleResolution=node10' has been removed. Please remove it from your configuration.", ts7],
+    ["tsconfig.json(4,15): error TS5102: Option 'target=ES5' has been removed. Please remove it from your configuration.", ts7],
+    ["Option 'downlevelIteration' has been removed. Please remove it from your configuration.", ts7],
+    ["Error: typescript-eslint does not support TS 7.0.", "typescript-eslint-ts7"],
+  ];
+  for (const [t, id] of cases) {
+    const ms = JSON.parse(run(["--json", t]).stdout).matches;
+    assert.equal(ms[0]?.id, id, t);
+    assert.ok(!ms.some((m) => m.id === "configuration"), "Auth.js Configuration listed for: " + t);
+  }
+  // Auth.js Configuration still wins for its own errors
+  assert.equal(JSON.parse(run(["--json", "https://my-app.com/api/auth/error?error=Configuration"]).stdout).matches[0]?.id, "configuration");
+  assert.equal(JSON.parse(run(["--json", "There is a problem with the server configuration. Check the server logs for more information."]).stdout).matches[0]?.id, "configuration");
+});
+
+test("typescript 7 next to eslint-config-next warns and links the typescript-eslint fix page", () => {
+  const pkg = (ts) => JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0" }, devDependencies: { eslint: "^9", "eslint-config-next": "16.5.0", typescript: ts } });
+  for (const spec of ["^7.0.2", "latest"]) {
+    const f = JSON.parse(run([project({ "package.json": pkg(spec) }), "--json"]).stdout).findings.find((x) => /typescript-eslint/.test(x.title));
+    assert.ok(f, spec);
+    assert.match(f.url ?? "", /fix\/nextjs\/typescript-eslint-ts7\?ref=cli/);
+  }
+  for (const spec of ["^5", "6.0.3", "npm:@typescript/typescript6@^6.0.2"])
+    assert.ok(!JSON.parse(run([project({ "package.json": pkg(spec) }), "--json"]).stdout).findings.some((x) => /typescript-eslint/.test(x.title)), spec);
+});
+
+test("tsconfig.json baseUrl warns on TypeScript 7 (TS5102) and 6 (TS5101), with the line, and stays quiet on 5", () => {
+  const pkg = (ts) => JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0" }, devDependencies: { typescript: ts } });
+  const TSC = `{
+  // comment with "baseUrl": "." inside, must not count
+  "compilerOptions": {
+    "strict": true,
+    "baseUrl": ".",
+    "paths": { "@/*": ["./src/*"] },
+  },
+}`;
+  const find = (files) => JSON.parse(run([tree(files), "--json"]).stdout).findings.find((x) => /baseUrl/.test(x.title));
+  // The installed version is what runs; without node_modules the package.json range decides.
+  let f = find({ "package.json": pkg("^7.0.2"), "tsconfig.json": TSC, "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version: "7.0.2" }) });
+  assert.ok(f, "ts 7 installed");
+  assert.equal(f.title, "tsconfig.json:5 sets baseUrl, which TypeScript 7 removed");
+  assert.match(f.detail, /TS5102/);
+  assert.match(f.url ?? "", /fix\/nextjs\/typescript-7-baseurl-removed\?ref=cli/);
+  f = find({ "package.json": pkg("latest"), "tsconfig.json": TSC });
+  assert.ok(f && /TypeScript 7 removed/.test(f.title) && /latest/.test(f.detail), "latest, not installed");
+  f = find({ "package.json": pkg("6.0.3"), "tsconfig.json": TSC });
+  assert.ok(f && /TypeScript 6 rejects/.test(f.title) && /TS5101/.test(f.detail), "ts 6");
+  // ignoreDeprecations 6.0 is enough on 6 only
+  const IGN = TSC.replace('"baseUrl": ".",', '"baseUrl": ".", "ignoreDeprecations": "6.0",');
+  assert.equal(find({ "package.json": pkg("6.0.3"), "tsconfig.json": IGN }), undefined, "ts 6 + ignoreDeprecations");
+  assert.ok(find({ "package.json": pkg("^7.0.2"), "tsconfig.json": IGN }), "ts 7 + ignoreDeprecations still warns");
+  // TypeScript 5 (range or installed) and tsconfigs without baseUrl: nothing
+  assert.equal(find({ "package.json": pkg("^5"), "tsconfig.json": TSC }), undefined, "^5");
+  assert.equal(find({ "package.json": pkg("latest"), "tsconfig.json": TSC, "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version: "5.9.3" }) }), undefined, "5.9.3 installed");
+  assert.equal(find({ "package.json": pkg("^7.0.2"), "tsconfig.json": NEXT_TSCONFIG }), undefined, "no baseUrl");
 });
