@@ -6,7 +6,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { matchErrors, checkPackageJson, checkEnv, looksLikeMiddleware, checkMiddleware, ENTRY_COUNT, parseVer, nodeRangeMax, nodeVersionFileMax, belowNextNode, NEXT_NODE_ERROR, type Hit, type PkgFinding } from "@/lib/doctor";
 
-const VERSION = "0.1.29";
+const VERSION = "0.1.30";
 const SITE = "https://vibeboot.dev";
 const ref = (p: string) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 const fixUrl = (h: { tool: string; id: string }) => ref(`/fix/${h.tool}/${h.id}`);
@@ -49,6 +49,8 @@ function printHit(h: Hit, i: number) {
   say(`    ${dim("Prompt for your agent:")}`);
   say(wrap(h.prompt, "      "));
   say(`    ${dim("Verified on")} ${h.versions}, ${h.verified}. ${dim("Full fix:")} ${fixUrl(h)}`);
+  // Dec 14, 2026: every TS 7 removed option error (target=ES5, downlevelIteration, outFile...) lands on the baseUrl page
+  if (h.tool === "nextjs" && h.id === "typescript-7-baseurl-removed") say(`    ${dim("More than baseUrl? Check the whole tsconfig.json:")} ${ref("/tools/typescript-7-tsconfig-checker")}`);
   say();
 }
 
@@ -57,6 +59,13 @@ function errorMode(text: string, json: boolean) {
   if (json) { console.log(JSON.stringify({ mode: "error", matches: hits.map((h) => ({ ...h, url: fixUrl(h) })) }, null, 2)); return hits.length ? 0 : 1; }
   if (!hits.length) {
     say(`No match among ${ENTRY_COUNT} known Next.js, Auth.js, Prisma and Stripe webhook errors.`);
+    // Dec 14, 2026: TS2582 / TS2593 / TS2304 for Vitest globals, reproduced on the SaaS starter (next 16.4.5, vitest 4.1.12)
+    if (/Cannot find name '(describe|it|test|expect|vi|suite|beforeEach|afterEach|beforeAll|afterAll)'/.test(text) && (/TS2582|TS2593|test runner/.test(text) || /Cannot find name '(vi|describe|beforeEach|afterEach|beforeAll|afterAll)'/.test(text))) {
+      say("This looks like a Vitest test file that uses describe, it, expect or vi without importing them.");
+      say(wrap(`- Import them in that file: import { describe, it, expect, vi } from "vitest" (only the ones it uses). Or, to keep globals, set test: { globals: true } in vitest.config and add "vitest/globals" to compilerOptions.types in tsconfig.json.`, "  "));
+      say(wrap(`- If vitest is installed, this is not a missing package. A missing runner gives TS2307 Cannot find module 'vitest' instead.`, "  "));
+      say(wrap(`- Then npx tsc --noEmit, npm test and npm run build. Scan the project to find every such file: npx github:vibeboot/vibeboot-doctor`, "  "));
+    }
     say(dim(`Paste the first error line plus a few lines after it. Browse every fix: ${ref("/fix")}`));
   } else {
     say(bold(`Best match${hits.length > 1 ? "es" : ""} for your error:`)); say();
@@ -438,6 +447,90 @@ export function tsconfigCovers(tsText: string | null, rel: string): boolean | nu
   if (files.includes(rel)) return true;
   return inc.some((p) => tsGlob(p)(rel)) && !exc.some((p) => tsGlob(p)(rel));
 }
+/* Test files that use Vitest globals (describe, it, expect, vi...) without importing them (Dec 14, 2026). Reproduced on the
+ * SaaS starter (next 16.4.5, vitest 4.1.12): delete the `import { describe, expect, it, vi } from "vitest"` line and tsc and
+ * next build stop with TS2582 "Cannot find name 'describe'. Do you need to install type definitions for a test runner?" (and
+ * TS2304 Cannot find name 'vi'), then Failed to type check, while vitest itself fails with "ReferenceError: describe is not
+ * defined" unless vitest.config has test.globals true. Adding "vitest/globals" to compilerOptions.types, or a .d.ts with
+ * /// <reference types="vitest/globals" />, made tsc pass. */
+export const TEST_GLOBALS = ["suite", "test", "describe", "it", "expect", "expectTypeOf", "assertType", "assert", "vitest", "vi", "beforeAll", "afterAll", "beforeEach", "afterEach", "aroundEach", "aroundAll", "onTestFailed", "onTestFinished"];
+/** Comments and string / template literal contents blanked (newlines kept), regex literals blanked too, so only code is searched. */
+export function stripCode(text: string): string {
+  let out = "", i = 0; const n = text.length;
+  let prev = ""; // last significant code char, to tell a regex literal from division
+  while (i < n) {
+    const c = text[i];
+    if (c === "/" && text[i + 1] === "/") { while (i < n && text[i] !== "\n") { out += " "; i++; } continue; }
+    if (c === "/" && text[i + 1] === "*") { const e = text.indexOf("*/", i + 2); const end = e < 0 ? n : e + 2; out += text.slice(i, end).replace(/[^\n]/g, " "); i = end; continue; }
+    if (c === '"' || c === "'" || c === "`") {
+      out += c; i++;
+      while (i < n && text[i] !== c) { if (text[i] === "\\") { out += "  "; i += 2; continue; } if (text[i] === "\n" && c !== "`") break; out += text[i] === "\n" ? "\n" : " "; i++; }
+      if (i < n) { out += text[i]; i++; }
+      prev = c; continue;
+    }
+    if (c === "/" && (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev))) {
+      // regex literal
+      let j = i + 1, cls = false, ok = false;
+      while (j < n && text[j] !== "\n") { if (text[j] === "\\") { j += 2; continue; } if (text[j] === "[") cls = true; else if (text[j] === "]") cls = false; else if (text[j] === "/" && !cls) { ok = true; break; } j++; }
+      if (ok) { out += "/" + " ".repeat(j - i - 1) + "/"; i = j + 1; prev = "/"; continue; }
+    }
+    out += c; if (!/\s/.test(c)) prev = c; i++;
+  }
+  return out;
+}
+/** First use of a test global that the file never imports or declares: { name, line } or null. */
+export function findUndeclaredTestGlobals(text: string): { name: string; line: number } | null {
+  const code = stripCode(text);
+  const names = TEST_GLOBALS.join("|");
+  const declared = new Set<string>();
+  // import { describe, it as x } from "...", import vi from "vitest", export { ... } from
+  for (const m of code.matchAll(/\b(?:import|export)\s+(?:type\s+)?([^;]*?)\s+from\b/g)) {
+    const clause = m[1];
+    const braces = clause.match(/\{([\s\S]*)\}/);
+    if (braces) for (const part of braces[1].split(",")) { const bits = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/); const local = (bits[1] ?? bits[0]).trim(); if (local) declared.add(local); }
+    const def = clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, " ").trim().split(/\s+/)[0];
+    if (def && def !== "*" && /^[\w$]+$/.test(def)) declared.add(def);
+    const star = clause.match(/\*\s+as\s+([\w$]+)/); if (star) declared.add(star[1]);
+  }
+  for (const m of code.matchAll(/\b(?:const|let|var|function|class)\s+([\w$]+)/g)) declared.add(m[1]);
+  for (const m of code.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}/g)) for (const part of m[1].split(",")) { const bits = part.split(":"); const local = (bits[1] ?? bits[0]).split("=")[0].trim(); if (local) declared.add(local); }
+  for (const m of code.matchAll(/\bdeclare\s+(?:const|let|var|function)\s+([\w$]+)/g)) declared.add(m[1]);
+  const re = new RegExp(`(^|[^\\w$.'"\`])(${names})\\b(?=\\s*(?:\\.\\w+)*\\s*\\()`, "g");
+  for (let m; (m = re.exec(code)); ) {
+    const name = m[2];
+    if (declared.has(name)) continue;
+    // skip object keys and labels is handled by the lookbehind-ish prefix; skip `x.describe(` via the dot in the prefix class
+    return { name, line: code.slice(0, m.index + m[1].length).split("\n").length };
+  }
+  return null;
+}
+/** Are Vitest globals typed in this project? true, false, or null when it can't tell (types inherited via extends, unparsable). */
+export function vitestGlobalsTyped(abs: string, tsText: string | null): boolean | null {
+  if (tsText == null) return false;
+  let j: { compilerOptions?: { types?: unknown }; extends?: unknown };
+  try { j = parseJsonc(tsText) as typeof j; } catch { return null; }
+  const types = j?.compilerOptions?.types;
+  if (Array.isArray(types) && types.some((t) => typeof t === "string" && /^(vitest\/globals|@jest\/globals|jest|mocha)$/.test(t))) return true;
+  if (types === undefined && j?.extends !== undefined) return null;
+  // .d.ts files anywhere in the project (outside node_modules) with a vitest/globals or jest reference, or next-env.d.ts
+  const stack = [""]; let seen = 0;
+  while (stack.length && seen < 4000) {
+    const rel = stack.pop()!; let ents: fs.Dirent[];
+    try { ents = fs.readdirSync(path.join(abs, rel), { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const r = rel ? `${rel}/${e.name}` : e.name; seen++;
+      if (e.isDirectory()) { if (!SRC_SKIP.has(e.name) && !e.name.startsWith(".")) stack.push(r); }
+      else if (e.isFile() && /\.d\.[cm]?ts$/.test(e.name)) {
+        const t = readIf(path.join(abs, r)) ?? "";
+        if (/\/\/\/\s*<reference\s+(?:types|path)\s*=\s*["'][^"']*(?:vitest\/globals|@jest\/globals|jest|mocha)/.test(t)) return true;
+        if (/\bdeclare\s+(?:const|let|var|function)\s+(?:describe|it|test|expect|vi)\b/.test(t)) return true;
+        if (/\b(?:vitest\/globals|@jest\/globals)\b/.test(t) && /\bimport\b/.test(t)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** tsconfig.json baseUrl vs the TypeScript that will run (Dec 13, 2026). Reproduced on next 16.4.5: with "baseUrl" in tsconfig.json,
  * typescript 7.0.2 stops tsc and next build with TS5102 (ignoreDeprecations doesn't help), 6.0.3 stops them with TS5101 unless
  * "ignoreDeprecations": "6.0" is set, 5.9.3 passes. `installed` is node_modules/typescript's version, `spec` the package.json range. */
@@ -618,6 +711,7 @@ function projectMode(dir: string, json: boolean) {
   const serverEnvInClient: { at: string; names: string[] }[] = [];
   const browserState: string[] = [], browserTopClient: string[] = [], browserTopOther: string[] = [];
   const runnerImports: { file: string; line: number; pkg: string }[] = [];
+  const globalTests: { file: string; line: number; name: string }[] = [];
   const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n) => fs.existsSync(path.join(abs, n)));
   const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
   const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
@@ -641,6 +735,7 @@ function projectMode(dir: string, json: boolean) {
       else if (!prismaFiles.some((p) => p.at.startsWith(`${f}:`))) prismaFiles.push({ at: `${f}:${h.line}`, cached: h.cached });
     }
     if (isRunnerFile(f) && /vitest|@jest\/globals|@playwright\/test/.test(t)) for (const h of findRunnerImports(t)) runnerImports.push({ file: f, line: h.line, pkg: h.pkg });
+    if (/\.[cm]?tsx?$/.test(f) && isTestFile(f)) { const g = findUndeclaredTestGlobals(t); if (g) globalTests.push({ file: f, line: g.line, name: g.name }); }
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}…)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -704,6 +799,27 @@ function projectMode(dir: string, json: boolean) {
         file: hits[0].file,
         url: ref("/fix/nextjs/test-runner-not-installed"),
       });
+    }
+  }
+
+  // Test files using Vitest globals without importing them (Dec 14, 2026, see findUndeclaredTestGlobals)
+  if (globalTests.length && !("error" in pkg)) {
+    let hasVitest = false; try { const j = JSON.parse(pkgText!); hasVitest = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].some((k) => j?.[k]?.vitest); } catch { /* not json */ }
+    hasVitest = hasVitest || fs.existsSync(path.join(abs, "node_modules", "vitest", "package.json"));
+    const tsText = readIf(path.join(abs, "tsconfig.json"));
+    if (hasVitest && vitestGlobalsTyped(abs, tsText) === false) {
+      const hits = globalTests.filter((h) => tsconfigCovers(tsText, h.file) === true);
+      if (hits.length) {
+        const isNext = stack.includes("Next.js");
+        const at = hits.map((h) => `${h.file}:${h.line} (${h.name})`);
+        findings.push({
+          severity: "warn",
+          title: `Tests use Vitest globals like describe, it, expect or vi without importing them: ${where(at)}`,
+          detail: `Vitest only provides describe, it, expect, vi and the hooks as globals when you turn that on. These files call them without importing them from "vitest", and tsconfig.json doesn't load the vitest/globals types, so ${isNext ? "next build stops at Running TypeScript" : "tsc stops"} with: error TS2582: Cannot find name 'describe'. Do you need to install type definitions for a test runner?${isNext ? ", then Failed to type check" : ""} (reproduced Dec 14, 2026 on next 16.4.5 with vitest 4.1.12). vitest run fails too with ReferenceError: describe is not defined, unless vitest.config sets test.globals to true.`,
+          fix: ['Import them in each test file: import { describe, it, expect, vi } from "vitest" (list only the ones the file uses)', 'Or keep the globals: set test: { globals: true } in vitest.config, and add "vitest/globals" to compilerOptions.types in tsconfig.json (if types is not set yet, list the types you already rely on too, such as "node")', "Then npx tsc --noEmit, npm test and npm run build"],
+          file: hits[0].file,
+        });
+      }
     }
   }
 

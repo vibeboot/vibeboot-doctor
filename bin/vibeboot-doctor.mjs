@@ -1,5 +1,3 @@
-#!/usr/bin/env node
-
 // ../vibeboot-doctor/src/cli.ts
 import fs from "node:fs";
 import path from "node:path";
@@ -2129,7 +2127,7 @@ function checkMiddleware(text) {
 }
 
 // ../vibeboot-doctor/src/cli.ts
-var VERSION = "0.1.29";
+var VERSION = "0.1.30";
 var SITE = "https://vibeboot.dev";
 var ref = (p) => /^https?:\/\//i.test(p) ? p : `${SITE}${p}${p.includes("?") ? "&" : "?"}ref=cli`;
 var fixUrl = (h) => ref(`/fix/${h.tool}/${h.id}`);
@@ -2184,6 +2182,7 @@ function printHit(h, i) {
   say(`    ${dim("Prompt for your agent:")}`);
   say(wrap(h.prompt, "      "));
   say(`    ${dim("Verified on")} ${h.versions}, ${h.verified}. ${dim("Full fix:")} ${fixUrl(h)}`);
+  if (h.tool === "nextjs" && h.id === "typescript-7-baseurl-removed") say(`    ${dim("More than baseUrl? Check the whole tsconfig.json:")} ${ref("/tools/typescript-7-tsconfig-checker")}`);
   say();
 }
 function errorMode(text, json) {
@@ -2194,6 +2193,12 @@ function errorMode(text, json) {
   }
   if (!hits.length) {
     say(`No match among ${ENTRY_COUNT} known Next.js, Auth.js, Prisma and Stripe webhook errors.`);
+    if (/Cannot find name '(describe|it|test|expect|vi|suite|beforeEach|afterEach|beforeAll|afterAll)'/.test(text) && (/TS2582|TS2593|test runner/.test(text) || /Cannot find name '(vi|describe|beforeEach|afterEach|beforeAll|afterAll)'/.test(text))) {
+      say("This looks like a Vitest test file that uses describe, it, expect or vi without importing them.");
+      say(wrap(`- Import them in that file: import { describe, it, expect, vi } from "vitest" (only the ones it uses). Or, to keep globals, set test: { globals: true } in vitest.config and add "vitest/globals" to compilerOptions.types in tsconfig.json.`, "  "));
+      say(wrap(`- If vitest is installed, this is not a missing package. A missing runner gives TS2307 Cannot find module 'vitest' instead.`, "  "));
+      say(wrap(`- Then npx tsc --noEmit, npm test and npm run build. Scan the project to find every such file: npx github:vibeboot/vibeboot-doctor`, "  "));
+    }
     say(dim(`Paste the first error line plus a few lines after it. Browse every fix: ${ref("/fix")}`));
   } else {
     say(bold(`Best match${hits.length > 1 ? "es" : ""} for your error:`));
@@ -2575,6 +2580,143 @@ function tsconfigCovers(tsText, rel) {
   if (files.includes(rel)) return true;
   return inc.some((p) => tsGlob(p)(rel)) && !exc.some((p) => tsGlob(p)(rel));
 }
+var TEST_GLOBALS = ["suite", "test", "describe", "it", "expect", "expectTypeOf", "assertType", "assert", "vitest", "vi", "beforeAll", "afterAll", "beforeEach", "afterEach", "aroundEach", "aroundAll", "onTestFailed", "onTestFinished"];
+function stripCode(text) {
+  let out2 = "", i = 0;
+  const n = text.length;
+  let prev = "";
+  while (i < n) {
+    const c2 = text[i];
+    if (c2 === "/" && text[i + 1] === "/") {
+      while (i < n && text[i] !== "\n") {
+        out2 += " ";
+        i++;
+      }
+      continue;
+    }
+    if (c2 === "/" && text[i + 1] === "*") {
+      const e = text.indexOf("*/", i + 2);
+      const end = e < 0 ? n : e + 2;
+      out2 += text.slice(i, end).replace(/[^\n]/g, " ");
+      i = end;
+      continue;
+    }
+    if (c2 === '"' || c2 === "'" || c2 === "`") {
+      out2 += c2;
+      i++;
+      while (i < n && text[i] !== c2) {
+        if (text[i] === "\\") {
+          out2 += "  ";
+          i += 2;
+          continue;
+        }
+        if (text[i] === "\n" && c2 !== "`") break;
+        out2 += text[i] === "\n" ? "\n" : " ";
+        i++;
+      }
+      if (i < n) {
+        out2 += text[i];
+        i++;
+      }
+      prev = c2;
+      continue;
+    }
+    if (c2 === "/" && (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev))) {
+      let j = i + 1, cls = false, ok = false;
+      while (j < n && text[j] !== "\n") {
+        if (text[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text[j] === "[") cls = true;
+        else if (text[j] === "]") cls = false;
+        else if (text[j] === "/" && !cls) {
+          ok = true;
+          break;
+        }
+        j++;
+      }
+      if (ok) {
+        out2 += "/" + " ".repeat(j - i - 1) + "/";
+        i = j + 1;
+        prev = "/";
+        continue;
+      }
+    }
+    out2 += c2;
+    if (!/\s/.test(c2)) prev = c2;
+    i++;
+  }
+  return out2;
+}
+function findUndeclaredTestGlobals(text) {
+  const code = stripCode(text);
+  const names = TEST_GLOBALS.join("|");
+  const declared = /* @__PURE__ */ new Set();
+  for (const m of code.matchAll(/\b(?:import|export)\s+(?:type\s+)?([^;]*?)\s+from\b/g)) {
+    const clause = m[1];
+    const braces = clause.match(/\{([\s\S]*)\}/);
+    if (braces) for (const part of braces[1].split(",")) {
+      const bits = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/);
+      const local = (bits[1] ?? bits[0]).trim();
+      if (local) declared.add(local);
+    }
+    const def = clause.replace(/\{[\s\S]*\}/, "").replace(/,/g, " ").trim().split(/\s+/)[0];
+    if (def && def !== "*" && /^[\w$]+$/.test(def)) declared.add(def);
+    const star = clause.match(/\*\s+as\s+([\w$]+)/);
+    if (star) declared.add(star[1]);
+  }
+  for (const m of code.matchAll(/\b(?:const|let|var|function|class)\s+([\w$]+)/g)) declared.add(m[1]);
+  for (const m of code.matchAll(/\b(?:const|let|var)\s*\{([^}]*)\}/g)) for (const part of m[1].split(",")) {
+    const bits = part.split(":");
+    const local = (bits[1] ?? bits[0]).split("=")[0].trim();
+    if (local) declared.add(local);
+  }
+  for (const m of code.matchAll(/\bdeclare\s+(?:const|let|var|function)\s+([\w$]+)/g)) declared.add(m[1]);
+  const re = new RegExp(`(^|[^\\w$.'"\`])(${names})\\b(?=\\s*(?:\\.\\w+)*\\s*\\()`, "g");
+  for (let m; m = re.exec(code); ) {
+    const name = m[2];
+    if (declared.has(name)) continue;
+    return { name, line: code.slice(0, m.index + m[1].length).split("\n").length };
+  }
+  return null;
+}
+function vitestGlobalsTyped(abs, tsText) {
+  if (tsText == null) return false;
+  let j;
+  try {
+    j = parseJsonc(tsText);
+  } catch {
+    return null;
+  }
+  const types = j?.compilerOptions?.types;
+  if (Array.isArray(types) && types.some((t) => typeof t === "string" && /^(vitest\/globals|@jest\/globals|jest|mocha)$/.test(t))) return true;
+  if (types === void 0 && j?.extends !== void 0) return null;
+  const stack = [""];
+  let seen = 0;
+  while (stack.length && seen < 4e3) {
+    const rel = stack.pop();
+    let ents;
+    try {
+      ents = fs.readdirSync(path.join(abs, rel), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of ents) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      seen++;
+      if (e.isDirectory()) {
+        if (!SRC_SKIP.has(e.name) && !e.name.startsWith(".")) stack.push(r);
+      } else if (e.isFile() && /\.d\.[cm]?ts$/.test(e.name)) {
+        const t = readIf(path.join(abs, r)) ?? "";
+        if (/\/\/\/\s*<reference\s+(?:types|path)\s*=\s*["'][^"']*(?:vitest\/globals|@jest\/globals|jest|mocha)/.test(t)) return true;
+        if (/\bdeclare\s+(?:const|let|var|function)\s+(?:describe|it|test|expect|vi)\b/.test(t)) return true;
+        if (/\b(?:vitest\/globals|@jest\/globals)\b/.test(t) && /\bimport\b/.test(t)) return true;
+      }
+    }
+  }
+  return false;
+}
 function tsBaseUrlProblem(tsText, spec, installed) {
   if (tsText == null) return null;
   let j;
@@ -2798,6 +2940,7 @@ function projectMode(dir, json) {
   const serverEnvInClient = [];
   const browserState = [], browserTopClient = [], browserTopOther = [];
   const runnerImports = [];
+  const globalTests = [];
   const cfgName = ["next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs", "next.config.mts"].find((n2) => fs.existsSync(path.join(abs, n2)));
   const cfgText = cfgName ? readIf(path.join(abs, cfgName)) : "";
   const cfgEnv = stack.includes("Next.js") && cfgText != null ? nextConfigEnvKeys(cfgText) : null;
@@ -2825,6 +2968,10 @@ function projectMode(dir, json) {
       else if (!prismaFiles.some((p) => p.at.startsWith(`${f}:`))) prismaFiles.push({ at: `${f}:${h.line}`, cached: h.cached });
     }
     if (isRunnerFile(f) && /vitest|@jest\/globals|@playwright\/test/.test(t)) for (const h of findRunnerImports(t)) runnerImports.push({ file: f, line: h.line, pkg: h.pkg });
+    if (/\.[cm]?tsx?$/.test(f) && isTestFile(f)) {
+      const g = findUndeclaredTestGlobals(t);
+      if (g) globalTests.push({ file: f, line: g.line, name: g.name });
+    }
     if (t.includes("price_") && !isTestFile(f)) for (const h of findStripePriceIds(t)) priceIds.push(`${f}:${h.line} (${h.id.slice(0, 10)}\u2026)`);
     if (isSegmentFile(f) && (t.includes("maxDuration") || t.includes("runtime"))) {
       const a = findAiRouteLimits(t);
@@ -2887,6 +3034,30 @@ function projectMode(dir, json) {
         file: hits[0].file,
         url: ref("/fix/nextjs/test-runner-not-installed")
       });
+    }
+  }
+  if (globalTests.length && !("error" in pkg)) {
+    let hasVitest = false;
+    try {
+      const j = JSON.parse(pkgText);
+      hasVitest = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].some((k) => j?.[k]?.vitest);
+    } catch {
+    }
+    hasVitest = hasVitest || fs.existsSync(path.join(abs, "node_modules", "vitest", "package.json"));
+    const tsText = readIf(path.join(abs, "tsconfig.json"));
+    if (hasVitest && vitestGlobalsTyped(abs, tsText) === false) {
+      const hits = globalTests.filter((h) => tsconfigCovers(tsText, h.file) === true);
+      if (hits.length) {
+        const isNext = stack.includes("Next.js");
+        const at = hits.map((h) => `${h.file}:${h.line} (${h.name})`);
+        findings.push({
+          severity: "warn",
+          title: `Tests use Vitest globals like describe, it, expect or vi without importing them: ${where(at)}`,
+          detail: `Vitest only provides describe, it, expect, vi and the hooks as globals when you turn that on. These files call them without importing them from "vitest", and tsconfig.json doesn't load the vitest/globals types, so ${isNext ? "next build stops at Running TypeScript" : "tsc stops"} with: error TS2582: Cannot find name 'describe'. Do you need to install type definitions for a test runner?${isNext ? ", then Failed to type check" : ""} (reproduced Dec 14, 2026 on next 16.4.5 with vitest 4.1.12). vitest run fails too with ReferenceError: describe is not defined, unless vitest.config sets test.globals to true.`,
+          fix: ['Import them in each test file: import { describe, it, expect, vi } from "vitest" (list only the ones the file uses)', 'Or keep the globals: set test: { globals: true } in vitest.config, and add "vitest/globals" to compilerOptions.types in tsconfig.json (if types is not set yet, list the types you already rely on too, such as "node")', "Then npx tsc --noEmit, npm test and npm run build"],
+          file: hits[0].file
+        });
+      }
     }
   }
   for (const n2 of ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"]) {
@@ -2960,6 +3131,7 @@ main().then((c2) => process.exit(c2), (e) => {
 });
 export {
   CLIENT_ENV_OK,
+  TEST_GLOBALS,
   TEST_RUNNERS,
   blankNonCode,
   findAiRouteLimits,
@@ -2972,6 +3144,7 @@ export {
   findStripePriceIds,
   findTextStreamLoops,
   findUncoveredInstallScripts,
+  findUndeclaredTestGlobals,
   isClientFile,
   isRunnerFile,
   isScriptFile,
@@ -2979,7 +3152,9 @@ export {
   isTestFile,
   nextConfigEnvKeys,
   parseJsonc,
+  stripCode,
   stripComments,
   tsBaseUrlProblem,
-  tsconfigCovers
+  tsconfigCovers,
+  vitestGlobalsTyped
 };

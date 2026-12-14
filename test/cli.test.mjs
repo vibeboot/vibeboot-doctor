@@ -936,3 +936,53 @@ test("tsconfig.json baseUrl warns on TypeScript 7 (TS5102) and 6 (TS5101), with 
   assert.equal(find({ "package.json": pkg("latest"), "tsconfig.json": TSC, "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version: "5.9.3" }) }), undefined, "5.9.3 installed");
   assert.equal(find({ "package.json": pkg("^7.0.2"), "tsconfig.json": NEXT_TSCONFIG }), undefined, "no baseUrl");
 });
+
+// Dec 14, 2026: Vitest globals used without an import. Reproduced on the SaaS starter (next 16.4.5, vitest 4.1.12): deleting the
+// import line gives TS2582 Cannot find name 'describe' and TS2304 Cannot find name 'vi' from tsc and next build.
+const GP = (extra = {}) => ({
+  "package.json": JSON.stringify({ dependencies: { next: "16.5.0", react: "19.3.0", "react-dom": "19.3.0" }, devDependencies: { vitest: "^4.1.12" } }),
+  "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true }, include: ["**/*.ts"] }),
+  ...extra,
+});
+const gwarns = (dir) => JSON.parse(run([dir, "--json"]).stdout).findings.filter((x) => /Tests use Vitest globals/.test(x.title));
+
+test("tests using describe, it, expect or vi without importing them are a WARN with file:line", () => {
+  const d = project(GP({ "ga.test.ts": 'describe("x", () => {\n  it("y", () => { expect(1).toBe(1); });\n});\n' }));
+  const w = gwarns(d);
+  assert.equal(w.length, 1);
+  assert.match(w[0].title, /ga\.test\.ts:1 \(describe\)/);
+  const v = project(GP({ "gb.test.ts": 'import { describe } from "vitest";\ndescribe("x", () => { vi.fn(); });\n' }));
+  assert.match(gwarns(v)[0].title, /gb\.test\.ts:2 \(vi\)/);
+});
+
+test("no globals WARN when imported, typed via types or a reference d.ts, excluded, extended, or without vitest", () => {
+  const G = 'describe("x", () => {\n  it("y", () => { expect(1).toBe(1); });\n});\n';
+  const quiet = [
+    GP({ "ga.test.ts": 'import {\n  describe,\n  it,\n  expect,\n} from "vitest";\n' + G }),
+    GP({ "ga.test.ts": G, "tsconfig.json": JSON.stringify({ compilerOptions: { types: ["vitest/globals"] }, include: ["**/*.ts"] }) }),
+    GP({ "ga.test.ts": G, "env.d.ts": '/// <reference types="vitest/globals" />\n' }),
+    GP({ "ga.test.ts": G, "tsconfig.json": JSON.stringify({ include: ["src/**/*.ts"] }) }),
+    GP({ "ga.test.ts": G, "tsconfig.json": JSON.stringify({ extends: "./base.json", include: ["**/*.ts"] }) }),
+    GP({ "ga.test.ts": G, "package.json": JSON.stringify({ dependencies: { next: "16.5.0" }, devDependencies: { jest: "^29" } }) }),
+    GP({ "ga.test.ts": '// describe("c", () => {})\nconst s = "it(1)";\nconst r = /expect\\(/;\n' }),
+    GP({ "ga.ts": G }),
+  ];
+  for (const files of quiet) assert.equal(gwarns(project(files)).length, 0, JSON.stringify(files));
+});
+
+test("error mode explains Cannot find name 'describe' (TS2582) and 'vi' (TS2304) instead of only No match", () => {
+  const a = run(["ga.test.ts(16,1): error TS2582: Cannot find name 'describe'. Do you need to install type definitions for a test runner?"]);
+  assert.match(a.stdout, /No match among 88/);
+  assert.match(a.stdout, /uses describe, it, expect or vi without importing them/);
+  assert.match(a.stdout, /import \{ describe, it, expect, vi \} from "vitest"/);
+  assert.match(run(["error TS2304: Cannot find name 'vi'."]).stdout, /without importing them/);
+  assert.doesNotMatch(run(["error TS2304: Cannot find name 'foo'."]).stdout, /without importing them/);
+  assert.doesNotMatch(run(["Cannot find name 'it'."]).stdout, /without importing them/);
+});
+
+test("TypeScript 7 removed option errors point to the tsconfig checker as well as the baseUrl page", () => {
+  const a = run(["error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration."]);
+  assert.match(a.stdout, /fix\/nextjs\/typescript-7-baseurl-removed/);
+  assert.match(a.stdout, /tools\/typescript-7-tsconfig-checker\?ref=cli/);
+  assert.doesNotMatch(run(["Error: typescript-eslint does not support TS 7.0."]).stdout, /typescript-7-tsconfig-checker/);
+});
